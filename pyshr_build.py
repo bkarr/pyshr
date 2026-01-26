@@ -1,4 +1,5 @@
 from cffi import FFI
+import platform
 
 ffi = FFI()
 
@@ -8,8 +9,32 @@ ffi.set_source("_pyshr",
         #include <time.h>
         #include <stdlib.h>
     """,
-    libraries=["shr", "rt"]
+    libraries=["shr", "rt", "atomic"]
 )
+
+# Detect platform to conditionally define sq_vec_s struct
+# On x86_64, the struct has a padding field for alignment
+is_x86_64 = platform.machine() in ('x86_64', 'AMD64')
+
+if is_x86_64:
+    sq_vec_typedef = """
+typedef struct sq_vec
+{
+    uint32_t _zeroes_;      // pad for alignment
+    sh_type_e type;         // type of data in vector
+    size_t len;             // length of data
+    void *base;             // pointer to vector data
+} sq_vec_s;
+"""
+else:
+    sq_vec_typedef = """
+typedef struct sq_vec
+{
+    sh_type_e type;         // type of data in vector
+    size_t len;             // length of data
+    void *base;             // pointer to vector data
+} sq_vec_s;
+"""
 
 ffi.cdef("""
 
@@ -22,38 +47,38 @@ struct timespec {
     long tv_nsec;
 };
 
-typedef enum                                                                     
-{                                                                                
-    SH_OK,                  // success                                           
-    SH_RETRY,               // retry previous                                    
-    SH_ERR_EMPTY,           // no items available                                
-    SH_ERR_LIMIT,           // depth limit reached                               
-    SH_ERR_ARG,             // invalid argument                                  
-    SH_ERR_NOMEM,           // not enough memory to satisfy request              
-    SH_ERR_ACCESS,          // permission error                                  
-    SH_ERR_EXIST,           // existence error                                   
-    SH_ERR_STATE,           // invalid state                                     
-    SH_ERR_PATH,            // problem with path name                            
-    SH_ERR_NOSUPPORT,       // required operation not supported                  
-    SH_ERR_SYS,             // system error                                      
-    SH_ERR_CONFLICT,        // update conflict                                   
-    SH_ERR_NO_MATCH,        // no match found for key                            
-    SH_ERR_MAX          
-} sh_status_e;   
+typedef enum
+{
+    SH_OK,                  // success
+    SH_RETRY,               // retry previous
+    SH_ERR_EMPTY,           // no items available
+    SH_ERR_LIMIT,           // depth limit reached
+    SH_ERR_ARG,             // invalid argument
+    SH_ERR_NOMEM,           // not enough memory to satisfy request
+    SH_ERR_ACCESS,          // permission error
+    SH_ERR_EXIST,           // existence error
+    SH_ERR_STATE,           // invalid state
+    SH_ERR_PATH,            // problem with path name
+    SH_ERR_NOSUPPORT,       // required operation not supported
+    SH_ERR_SYS,             // system error
+    SH_ERR_CONFLICT,        // update conflict
+    SH_ERR_NO_MATCH,        // no match found for key
+    SH_ERR_MAX
+} sh_status_e;
 
 typedef struct shr_q shr_q_s;
 
-typedef enum                                                                     
-{                                                                                
-    SQ_EVNT_ALL = 0,        // not an event, used to simplify subscription          
-    SQ_EVNT_NONE = 0,       // non-event                                         
-    SQ_EVNT_INIT,           // first item added to queue                         
-    SQ_EVNT_LIMIT,          // queue limit reached                               
-    SQ_EVNT_TIME,           // max time limit reached                            
-    SQ_EVNT_LEVEL,          // depth level reached                               
-    SQ_EVNT_EMPTY,          // last item on queue removed                        
-    SQ_EVNT_NONEMPTY        // item added to empty queue                         
-} sq_event_e;        
+typedef enum
+{
+    SQ_EVNT_ALL = 0,        // not an event, used to simplify subscription
+    SQ_EVNT_NONE = 0,       // non-event
+    SQ_EVNT_INIT,           // first item added to queue
+    SQ_EVNT_LIMIT,          // queue limit reached
+    SQ_EVNT_TIME,           // max time limit reached
+    SQ_EVNT_LEVEL,          // depth level reached
+    SQ_EVNT_EMPTY,          // last item on queue removed
+    SQ_EVNT_NONEMPTY        // item added to empty queue
+} sq_event_e;
 
 typedef enum
 {
@@ -76,14 +101,7 @@ typedef enum
     SH_XML_T,               // xml string
     SH_STRUCT_T,            // binary struct
 } sh_type_e;
-
-typedef struct sq_vec
-{
-    uint32_t _zeroes_;      // pad for alignment
-    sh_type_e type;         // type of data in vector
-    size_t len;             // length of data
-    void *base;             // pointer to vector data
-} sq_vec_s;
+""" + sq_vec_typedef + """
 
 typedef struct  sq_item
 {
@@ -209,6 +227,12 @@ extern sq_item_s shr_q_remove_timedwait(
 
 extern sq_event_e shr_q_event(
     shr_q_s *q                  // pointer to queue struct -- not NULL
+);
+
+
+extern sq_event_e shr_q_event_timedwait(
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *timeout    // timeout value -- not NULL
 );
 
 

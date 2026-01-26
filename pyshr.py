@@ -437,13 +437,21 @@ class SharedQueue:
         '''
         return int(lib.shr_q_event(self.pq[0]))
 
+    def event_timedwait(self, time):
+        ''' return active event, wait up to specified time for an event
+        '''
+        ts = ffi.new('struct timespec *')
+        ts.tv_sec = math.trunc(time)
+        ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
+        return int(lib.shr_q_event_timedwait(self.pq[0], ts))
+
     def exceeds_idle_time(self, time):
         ''' tests to see if no item has been added within the specified time
         '''
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        return lib.shr_q_exceeds_idle_time(self.pq[0], ts)
+        return lib.shr_q_exceeds_idle_time(self.pq[0], ts.tv_sec, ts.tv_nsec)
 
     def count(self):
         ''' count of items on queue
@@ -465,7 +473,7 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        status = lib.shr_q_timelimit(self.pq[0], ts)
+        status = lib.shr_q_timelimit(self.pq[0], ts.tv_sec, ts.tv_nsec)
         if status:
             raise ShareException('timelimit', ShareError.text[status])
 
@@ -534,7 +542,7 @@ class SharedQueue:
         '''
         if not SQEvent.is_valid(event):
             raise ShareException('unsubscribe', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_subscribe(self.pq[0], event)
+        status = lib.shr_q_unsubscribe(self.pq[0], event)
         if status:
             raise ShareException('unsubscribe', ShareError.text[status])
 
@@ -558,13 +566,18 @@ class SharedQueue:
         '''
         return int(lib.shr_q_call_count(self.pq[0]))
 
+    def buffer(self):
+        ''' returns size of shared memory buffer for queue
+        '''
+        return int(lib.shr_q_buffer(self.pq[0]))
+
     def target_delay(self, time):
         ''' sets target delay and activates CoDel algorithm
         '''
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        status = lib.shr_q_target_delay(self.pq[0], ts)
+        status = lib.shr_q_target_delay(self.pq[0], ts.tv_sec, ts.tv_nsec)
         if status:
             raise ShareException('target_delay', ShareError.text[status])
 
