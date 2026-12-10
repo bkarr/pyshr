@@ -316,13 +316,13 @@ New functionality is added alongside existing code, never replacing it.
 
 ## Version Planning
 
-**Current**: 0.3.2
+**Current**: 0.4.0 (multiprocessing-compatible Queue, SharedQueue bug fixes)
 
 **Proposed Roadmap** (All Non-Breaking):
-- **0.4.0**: After Sprint 1 (context managers, exception hierarchy, try_remove())
-- **0.5.0**: After Sprint 2 (enums with is_valid(), type hints, properties)
-- **0.6.0**: After Sprint 3 (time helpers, better errors, logging)
-- **0.7.0**: After Sprint 4 (documentation, tests, polish)
+- **0.5.0**: After Sprint 1 (context managers, exception hierarchy, try_remove())
+- **0.6.0**: After Sprint 2 (enums with is_valid(), type hints, properties)
+- **0.7.0**: After Sprint 3 (time helpers, better errors, logging)
+- **0.8.0**: After Sprint 4 (documentation, tests, polish)
 - **1.0.0**: Future (when API is considered stable and frozen)
 
 **All versions maintain 100% backward compatibility.**

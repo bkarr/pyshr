@@ -4,8 +4,16 @@
 from __future__ import print_function
 from builtins import int
 import math
+import os
+import queue as _queue
 import signal
 import sys
+import threading
+import uuid
+import weakref
+from multiprocessing import resource_tracker
+from multiprocessing.reduction import ForkingPickler
+from time import monotonic as _monotonic
 
 from __about__ import (__author__, __email__, __libshr_version__, __license__,
                        __summary__, __title__, __uri__, __version__)
@@ -14,7 +22,7 @@ from _pyshr import ffi, lib
 __all__ = [
     "__title__", "__summary__", "__uri__", "__version__", "__author__",
     "__email__", "__license__", "__libshr_version__", 'ShareException',
-    'SQMode', 'SQEvent', 'SharedQueue'
+    'SQMode', 'SQEvent', 'SharedQueue', 'Queue', 'SimpleQueue'
 ]
 
 
@@ -36,7 +44,9 @@ class ShareError():
         "invalid state",
         "problem with path name",
         "required operation not supported",
-        "system error"
+        "system error",
+        "update conflict",
+        "no match found for key"
     ]
 
 
@@ -129,6 +139,33 @@ class SHType():
         return False
 
 
+def _timespec(seconds):
+    ''' convert float seconds to a new struct timespec '''
+    ts = ffi.new('struct timespec *')
+    ts.tv_sec = math.trunc(seconds)
+    ts.tv_nsec = int(math.modf(seconds)[0] * 1000000000)
+    return ts
+
+
+class _RecvBuffer:
+    ''' receive buffer that libshr grows with realloc as needed
+        one exists per thread so concurrent removes do not share memory
+    '''
+    __slots__ = ('buff', 'size')
+
+    def __init__(self):
+        self.buff = ffi.new('void *[1]')
+        self.size = ffi.new('size_t *')
+
+    def free(self, _free=lib.free, _null=ffi.NULL):
+        if self.buff[0] != _null:
+            _free(self.buff[0])
+            self.buff[0] = _null
+            self.size[0] = 0
+
+    __del__ = free
+
+
 class SharedQueue:
 
     @staticmethod
@@ -157,6 +194,7 @@ class SharedQueue:
                                  ShareError.text[lib.SH_ERR_ARG],
                                  size)
 
+        self._local = threading.local()
         name = name.encode(encoding = 'utf-8')
         self.pq = ffi.new("shr_q_s *[1]")
         if lib.shr_q_is_valid(name) and size == 0:
@@ -167,10 +205,43 @@ class SharedQueue:
             status = lib.shr_q_create(self.pq, name, size, mode)
             if status:
                 raise ShareException('create', ShareError.text[status])
-        self.buff = ffi.new("void *[1]")
-        self.buff_sz = ffi.new('size_t *')
-        self.buff[0] = ffi.NULL
-        self.buff_sz[0] = 0
+
+    @property
+    def _recv(self):
+        ''' receive buffer for the calling thread '''
+        rb = getattr(self._local, 'rb', None)
+        if rb is None:
+            rb = self._local.rb = _RecvBuffer()
+        return rb
+
+    @property
+    def buff(self):
+        return self._recv.buff
+
+    @property
+    def buff_sz(self):
+        return self._recv.size
+
+    def _handle(self):
+        ''' queue pointer, raises if queue was closed or destroyed '''
+        handle = self.pq[0]
+        if handle == ffi.NULL:
+            raise ShareException('queue', 'queue is closed')
+        return handle
+
+    def _release(self):
+        self.pq[0] = ffi.NULL
+        rb = getattr(self._local, 'rb', None)
+        if rb is not None:
+            rb.free()
+
+    @staticmethod
+    def _as_bytes(op, data):
+        if isinstance(data, str):
+            return data.encode(encoding = 'utf-8')
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            return bytes(data)
+        raise ShareException(op, 'incompatible data type', data)
 
     def destroy(self):
         ''' destroy queue
@@ -179,9 +250,8 @@ class SharedQueue:
             raise ShareException('destroy', ShareError.text[lib.SH_ERR_ARG])
         status = lib.shr_q_destroy(self.pq)
         if status:
-            raise ShareException(ShareError.text[status])
-        if self.buff[0]:
-            lib.free(self.buff[0])
+            raise ShareException('destroy', ShareError.text[status])
+        self._release()
 
     def close(self):
         ''' close queue instance, preserves queue
@@ -190,27 +260,22 @@ class SharedQueue:
             raise ShareException('close', ShareError.text[lib.SH_ERR_ARG])
         status = lib.shr_q_close(self.pq)
         if status:
-            raise ShareException(ShareError.text[status])
-        if self.buff[0]:
-            lib.free(self.buff[0])
+            raise ShareException('close', ShareError.text[status])
+        self._release()
 
     def add(self, data):
         ''' add data stream to queue
         '''
-        if not isinstance(data, bytes) and not isinstance(data, str):
-            raise ShareException('add', 'incompatible data type', data)
-        data = data.encode()
-        status = lib.shr_q_add(self.pq[0], data, len(data))
+        data = self._as_bytes('add', data)
+        status = lib.shr_q_add(self._handle(), data, len(data))
         if status:
             raise ShareException('add', ShareError.text[status])
 
     def add_wait(self, data):
         ''' add data stream to queue, block if full
         '''
-        if not isinstance(data, bytes) and not isinstance(data, str):
-            raise ShareException('add_wait', 'incompatible data type', data)
-        data = data.encode()
-        status = lib.shr_q_add_wait(self.pq[0], data, len(data))
+        data = self._as_bytes('add_wait', data)
+        status = lib.shr_q_add_wait(self._handle(), data, len(data))
         if status:
             raise ShareException('add_wait', ShareError.text[status])
 
@@ -220,14 +285,12 @@ class SharedQueue:
         data - string or bytes to put on queue
         time - float of time to wait
         '''
-        if not isinstance(data, bytes) and not isinstance(data, str):
-            raise ShareException('add_wait', 'incompatible data type', data)
-        data = data.encode()
+        data = self._as_bytes('add_timedwait', data)
         ts = ffi.new('struct timespec *')
         split = math.modf(time)
         ts.tv_sec = int(split[1])
         ts.tv_nsec = int(split[0] * 1000000000)
-        status = lib.shr_q_add_timedwait(self.pq[0], data, len(data), ts)
+        status = lib.shr_q_add_timedwait(self._handle(), data, len(data), ts)
         if status:
             raise ShareException('add_timedwait', ShareError.text[status])
 
@@ -300,7 +363,7 @@ class SharedQueue:
         vector = ffi.new('sq_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv(self.pq[0], vector, vcnt)
+        status = lib.shr_q_addv(self._handle(), vector, vcnt)
         if status:
             raise ShareException('add', ShareError.text[status])
 
@@ -313,7 +376,7 @@ class SharedQueue:
         vector = ffi.new('sq_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv_wait(self.pq[0], vector, vcnt)
+        status = lib.shr_q_addv_wait(self._handle(), vector, vcnt)
         if status:
             raise ShareException('add_wait', ShareError.text[status])
 
@@ -332,11 +395,11 @@ class SharedQueue:
         vector = ffi.new('sq_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv_timedwait(self.pq[0], vector, vcnt, ts)
+        status = lib.shr_q_addv_timedwait(self._handle(), vector, vcnt, ts)
         if status:
             raise ShareException('add_timedwait', ShareError.text[status])
 
-    def __to_list(self, item):
+    def _to_list(self, item):
         #import pdb; pdb.set_trace()
         result = []
         for i in range(item.vcount):
@@ -352,7 +415,7 @@ class SharedQueue:
                 if d_len == 8:
                     result.append(float(ffi.cast('double *', d_base)[0]))
                 else:
-                    raise ShareException('__to_list', 'incompatible float type')
+                    raise ShareException('_to_list', 'incompatible float type')
             elif d_type == lib.SH_ASCII_T:
                 result.append(bytes.decode(bytes(ffi.buffer(d_base, d_len))))
             elif d_type == lib.SH_STRM_T:
@@ -364,30 +427,30 @@ class SharedQueue:
             elif d_type == lib.SH_JSON_T:
                 result.append((d_type, bytes.decode(bytes(ffi.buffer(d_base, d_len)))))
             else:
-                raise ShareException('__to_list', 'incompatible data type')
+                raise ShareException('_to_list', 'incompatible data type')
         return result
 
     def remove(self):
         ''' remove item from queue without blocking
         '''
         item = ffi.new('sq_item_s *')
-        item = lib.shr_q_remove(self.pq[0], self.buff, self.buff_sz)
+        item = lib.shr_q_remove(self._handle(), self.buff, self.buff_sz)
         if item.status == lib.SH_ERR_EMPTY:
             return []
         if item.status:
             raise ShareException('remove', ShareError.text[item.status])
-        return self.__to_list(item)
+        return self._to_list(item)
 
     def remove_wait(self):
         ''' remove item from queue, block if empty
         '''
         item = ffi.new('sq_item_s *')
-        item = lib.shr_q_remove_wait(self.pq[0], self.buff, self.buff_sz)
+        item = lib.shr_q_remove_wait(self._handle(), self.buff, self.buff_sz)
         if item.status == lib.SH_ERR_EMPTY:
             return []
         if item.status:
             raise ShareException('remove_wait', ShareError.text[item.status])
-        return self.__to_list(item)
+        return self._to_list(item)
 
     def remove_timedwait(self, time):
         ''' remove item from queue, block for time if empty
@@ -397,20 +460,20 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        item = lib.shr_q_remove_timedwait(self.pq[0], self.buff, self.buff_sz, ts)
+        item = lib.shr_q_remove_timedwait(self._handle(), self.buff, self.buff_sz, ts)
         if item.status == lib.SH_ERR_EMPTY:
             return []
         if item.status:
             raise ShareException('remove_timedwait',
                                  ShareError.text[item.status])
-        return self.__to_list(item)
+        return self._to_list(item)
 
     def monitor(self, signo):
         ''' registers as monitoring process using specified signal
         '''
         if signo is None or not isinstance(signo, int):
             raise ShareException('monitor', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_monitor(self.pq[0], signo)
+        status = lib.shr_q_monitor(self._handle(), signo)
         if status:
             raise ShareException('monitor', ShareError.text[status])
 
@@ -419,7 +482,7 @@ class SharedQueue:
         '''
         if signo is None or not isinstance(signo, int):
             raise ShareException('monitor', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_listen(self.pq[0], signo)
+        status = lib.shr_q_listen(self._handle(), signo)
         if status:
             raise ShareException('monitor', ShareError.text[status])
 
@@ -428,14 +491,14 @@ class SharedQueue:
         '''
         if signo is None or not isinstance(signo, int):
             raise ShareException('monitor', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_call(self.pq[0], signo)
+        status = lib.shr_q_call(self._handle(), signo)
         if status:
             raise ShareException('monitor', ShareError.text[status])
 
     def event(self):
         ''' return active event
         '''
-        return int(lib.shr_q_event(self.pq[0]))
+        return int(lib.shr_q_event(self._handle()))
 
     def event_timedwait(self, time):
         ''' return active event, wait up to specified time for an event
@@ -443,7 +506,7 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        return int(lib.shr_q_event_timedwait(self.pq[0], ts))
+        return int(lib.shr_q_event_timedwait(self._handle(), ts))
 
     def exceeds_idle_time(self, time):
         ''' tests to see if no item has been added within the specified time
@@ -451,19 +514,19 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        return lib.shr_q_exceeds_idle_time(self.pq[0], ts.tv_sec, ts.tv_nsec)
+        return lib.shr_q_exceeds_idle_time(self._handle(), ts.tv_sec, ts.tv_nsec)
 
     def count(self):
         ''' count of items on queue
         '''
-        return int(lib.shr_q_count(self.pq[0]))
+        return int(lib.shr_q_count(self._handle()))
 
     def level(self, depth):
         ''' sets value for queue depth level event generation and for adaptive LIFO
         '''
         if depth is None or not isinstance(depth, int):
             raise ShareException('level', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_level(self.pq[0], depth)
+        status = lib.shr_q_level(self._handle(), depth)
         if status:
             raise ShareException('level', ShareError.text[status])
 
@@ -473,7 +536,7 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        status = lib.shr_q_timelimit(self.pq[0], ts.tv_sec, ts.tv_nsec)
+        status = lib.shr_q_timelimit(self._handle(), ts.tv_sec, ts.tv_nsec)
         if status:
             raise ShareException('timelimit', ShareError.text[status])
 
@@ -483,7 +546,7 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        status = lib.shr_q_clean(self.pq[0], ts)
+        status = lib.shr_q_clean(self._handle(), ts)
         if status:
             raise ShareException('clean', ShareError.text[status])
 
@@ -493,7 +556,7 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = 0
         ts.tv_nsec = 0
-        status = lib.shr_q_last_empty(self.pq[0], ts)
+        status = lib.shr_q_last_empty(self._handle(), ts)
         if status:
             raise ShareException('last_empty', ShareError.text[status])
         return (ts.tv_sec, ts.tv_nsec)
@@ -503,14 +566,14 @@ class SharedQueue:
         '''
         if flag is None or not isinstance(flag, bool):
             raise ShareException('discard', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_discard(self.pq[0], flag)
+        status = lib.shr_q_discard(self._handle(), flag)
         if status:
             raise ShareException('discard', ShareError.text[status])
 
     def will_discard(self):
         ''' tests to see if queue will discard expired items
         '''
-        return lib.shr_q_will_discard(self.pq[0])
+        return lib.shr_q_will_discard(self._handle())
 
     def limit_lifo(self, flag):
         ''' treat depth limit as limit for adaptive LIFO behavior
@@ -518,14 +581,14 @@ class SharedQueue:
         if flag is None or not isinstance(flag, bool):
             raise ShareException('limit_lifo', ShareError.text[lib.SH_ERR_ARG])
 
-        status = lib.shr_q_limit_lifo(self.pq[0], flag)
+        status = lib.shr_q_limit_lifo(self._handle(), flag)
         if status:
             raise ShareException('limit_lifo', ShareError.text[status])
 
     def will_lifo(self):
         ''' tests to see if queue will used adaptive LIFO
         '''
-        return lib.shr_q_will_lifo(self.pq[0])
+        return lib.shr_q_will_lifo(self._handle())
 
     def subscribe(self, event):
         ''' subscribe to see specified event
@@ -533,7 +596,7 @@ class SharedQueue:
         if not SQEvent.is_valid(event):
             raise ShareException('subscribe', ShareError.text[lib.SH_ERR_ARG])
 
-        status = lib.shr_q_subscribe(self.pq[0], event)
+        status = lib.shr_q_subscribe(self._handle(), event)
         if status:
             raise ShareException('subscribe', ShareError.text[status])
 
@@ -542,7 +605,7 @@ class SharedQueue:
         '''
         if not SQEvent.is_valid(event):
             raise ShareException('unsubscribe', ShareError.text[lib.SH_ERR_ARG])
-        status = lib.shr_q_unsubscribe(self.pq[0], event)
+        status = lib.shr_q_unsubscribe(self._handle(), event)
         if status:
             raise ShareException('unsubscribe', ShareError.text[status])
 
@@ -552,24 +615,24 @@ class SharedQueue:
         if not SQEvent.is_valid(event):
             raise ShareException('is_subscribed',
                                  ShareError.text[lib.SH_ERR_ARG])
-        return lib.shr_q_is_subscribed(self.pq[0], event)
+        return lib.shr_q_is_subscribed(self._handle(), event)
 
     def prod(self):
         ''' activates at least one blocked caller
         '''
-        status = lib.shr_q_prod(self.pq[0])
+        status = lib.shr_q_prod(self._handle())
         if status:
             raise ShareException('prod', ShareError.text[status])
 
     def call_count(self):
         ''' count of blocked remove calls
         '''
-        return int(lib.shr_q_call_count(self.pq[0]))
+        return int(lib.shr_q_call_count(self._handle()))
 
     def buffer(self):
         ''' returns size of shared memory buffer for queue
         '''
-        return int(lib.shr_q_buffer(self.pq[0]))
+        return int(lib.shr_q_buffer(self._handle()))
 
     def target_delay(self, time):
         ''' sets target delay and activates CoDel algorithm
@@ -577,9 +640,189 @@ class SharedQueue:
         ts = ffi.new('struct timespec *')
         ts.tv_sec = math.trunc(time)
         ts.tv_nsec = int(math.modf(time)[0] * 1000000000)
-        status = lib.shr_q_target_delay(self.pq[0], ts.tv_sec, ts.tv_nsec)
+        status = lib.shr_q_target_delay(self._handle(), ts.tv_sec, ts.tv_nsec)
         if status:
             raise ShareException('target_delay', ShareError.text[status])
+
+# longest single blocking call into libshr, so that signals such as
+# KeyboardInterrupt are handled promptly while put/get are blocked
+_POLL_INTERVAL = 0.1
+
+
+class Queue:
+    ''' drop-in replacement for multiprocessing.Queue backed by libshr
+
+        Objects are pickled and stored in a POSIX shared memory queue.
+        Unlike multiprocessing.Queue there is no feeder thread: put() has
+        written the item to shared memory by the time it returns.
+
+        The process that creates the queue owns it: the queue is removed
+        from the system when the owner's Queue object is garbage collected
+        or the owner exits. The multiprocessing resource tracker removes it
+        if the owner dies without cleaning up. Other processes receive the
+        queue by inheriting it (fork) or as a pickled argument (spawn,
+        forkserver), which reopens it by name.
+    '''
+
+    def __init__(self, maxsize=0, *, ctx=None):
+        ''' maxsize - most items the queue holds, <= 0 means system max
+            ctx - accepted for multiprocessing compatibility, ignored
+        '''
+        if not isinstance(maxsize, int):
+            raise TypeError('maxsize must be an int')
+        maxsize = max(maxsize, 0)
+        name = 'pyshr_%d_%s' % (os.getpid(), uuid.uuid4().hex)
+        sq = SharedQueue(name, SQMode.READWRITE, maxsize)
+        resource_tracker.register('/' + name, 'shared_memory')
+        self._setup(sq, name, maxsize, owner=True)
+
+    def _setup(self, sq, name, maxsize, owner):
+        self._sq = sq
+        self._name = name
+        self._maxsize = maxsize
+        self._closed = False
+        self._owner = owner
+        self._finalizer = weakref.finalize(
+            self, Queue._finalize, sq, name, os.getpid() if owner else None)
+
+    @staticmethod
+    def _finalize(sq, name, owner_pid):
+        # forked children inherit the finalizer, so only the owning
+        # process destroys the queue; everyone else just detaches
+        try:
+            if owner_pid == os.getpid():
+                if sq.pq[0] != ffi.NULL:
+                    sq.destroy()
+                resource_tracker.unregister('/' + name, 'shared_memory')
+            elif sq.pq[0] != ffi.NULL:
+                sq.close()
+        except ShareException:
+            pass
+
+    def __getstate__(self):
+        return (self._name, self._maxsize)
+
+    def __setstate__(self, state):
+        name, maxsize = state
+        if not SharedQueue.is_valid(name):
+            raise ShareException('Queue', 'queue no longer exists', name)
+        self._setup(SharedQueue(name, SQMode.READWRITE), name, maxsize,
+                    owner=False)
+
+    def __repr__(self):
+        return '<pyshr.Queue %s>' % self._name
+
+    @property
+    def name(self):
+        ''' name of the underlying libshr queue '''
+        return self._name
+
+    def _check_closed(self):
+        if self._closed:
+            raise ValueError('Queue %r is closed' % self)
+
+    @staticmethod
+    def _call(nowait, timed, block, timeout, busy):
+        ''' run nowait() or, when blocking, timed(timespec) in short slices
+            until busy(result) is false or the timeout expires
+        '''
+        if not block:
+            return nowait()
+        if timeout is not None:
+            if timeout < 0:
+                raise ValueError("'timeout' must be a non-negative number")
+            deadline = _monotonic() + timeout
+        while True:
+            if timeout is None:
+                wait = _POLL_INTERVAL
+            else:
+                wait = min(_POLL_INTERVAL, max(0.0, deadline - _monotonic()))
+            result = timed(_timespec(wait))
+            if not busy(result):
+                return result
+            if timeout is not None and _monotonic() >= deadline:
+                return result
+
+    def put(self, obj, block=True, timeout=None):
+        ''' put obj on queue, raises queue.Full if no room becomes available
+        '''
+        self._check_closed()
+        data = bytes(ForkingPickler.dumps(obj))
+        handle = self._sq._handle()
+        status = self._call(
+            lambda: lib.shr_q_add(handle, data, len(data)),
+            lambda ts: lib.shr_q_add_timedwait(handle, data, len(data), ts),
+            block, timeout, lambda status: status == lib.SH_ERR_LIMIT)
+        if status == lib.SH_ERR_LIMIT:
+            raise _queue.Full
+        if status:
+            raise ShareException('put', ShareError.text[status])
+
+    def get(self, block=True, timeout=None):
+        ''' remove and return an object, raises queue.Empty if none arrives
+        '''
+        self._check_closed()
+        handle = self._sq._handle()
+        rb = self._sq._recv
+        item = self._call(
+            lambda: lib.shr_q_remove(handle, rb.buff, rb.size),
+            lambda ts: lib.shr_q_remove_timedwait(handle, rb.buff, rb.size, ts),
+            block, timeout, lambda item: item.status == lib.SH_ERR_EMPTY)
+        if item.status == lib.SH_ERR_EMPTY:
+            raise _queue.Empty
+        if item.status:
+            raise ShareException('get', ShareError.text[item.status])
+        payload = self._sq._to_list(item)
+        if len(payload) != 1 or not isinstance(payload[0], bytes):
+            raise ShareException('get', 'item was not added by pyshr.Queue')
+        return ForkingPickler.loads(payload[0])
+
+    def put_nowait(self, obj):
+        return self.put(obj, False)
+
+    def get_nowait(self):
+        return self.get(False)
+
+    def qsize(self):
+        ''' approximate number of items on queue '''
+        self._check_closed()
+        return self._sq.count()
+
+    def empty(self):
+        return self.qsize() == 0
+
+    def full(self):
+        return self._maxsize > 0 and self.qsize() >= self._maxsize
+
+    def close(self):
+        ''' no more puts or gets from this process; a non-owner detaches now,
+            the owner keeps the queue alive for others until it is collected
+        '''
+        if self._closed:
+            return
+        self._closed = True
+        if not self._owner:
+            self._finalizer()
+
+    def join_thread(self):
+        ''' no-op: there is no feeder thread to join '''
+
+    def cancel_join_thread(self):
+        ''' no-op: there is no feeder thread to join '''
+
+
+class SimpleQueue(Queue):
+    ''' drop-in replacement for multiprocessing.SimpleQueue '''
+
+    def __init__(self, *, ctx=None):
+        super().__init__(0)
+
+    def put(self, obj):
+        super().put(obj)
+
+    def get(self):
+        return super().get()
+
 
 if __name__ == '__main__':
     #import pdb;pdb.set_trace()

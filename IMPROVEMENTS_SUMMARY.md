@@ -144,13 +144,13 @@ with SharedQueue('myqueue', SQMode.READWRITE) as q:
 ## Version Planning (All Non-Breaking)
 
 ```
-Current:  0.3.2
+Current:  0.4.0 (multiprocessing-compatible Queue, SharedQueue bug fixes)
 
 Proposed (all backward compatible):
-  0.4.0   - After Sprint 1 (context managers, exception hierarchy, try_remove)
-  0.5.0   - After Sprint 2 (enums, type hints, properties)
-  0.6.0   - After Sprint 3 (time helpers, better errors, logging)
-  0.7.0   - After Sprint 4 (documentation, tests, polish)
+  0.5.0   - After Sprint 1 (context managers, exception hierarchy, try_remove)
+  0.6.0   - After Sprint 2 (enums, type hints, properties)
+  0.7.0   - After Sprint 3 (time helpers, better errors, logging)
+  0.8.0   - After Sprint 4 (documentation, tests, polish)
   1.0.0   - Future (when API declared stable/frozen)
 
 All versions maintain 100% compatibility with 0.3.2 production code.

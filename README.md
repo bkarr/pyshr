@@ -1,10 +1,280 @@
 # pyshr
-Python package for calling libshr functions
 
-## Dependencies
-[Libshr](https://github.com/bkarr/libshr) 0.17.3 or later
+Python bindings for [libshr](https://github.com/bkarr/libshr), a C library of
+lock-free data structures in POSIX shared memory. pyshr exposes libshr's shared
+queue to Python through [CFFI](https://cffi.readthedocs.io/). Processes can then
+pass messages to each other through a named queue held in shared memory,
+without a broker or sockets.
 
-## Installation                                                                         
-    ~ $ git clone https://github.com/bkarr/pyshr.git                            
-    ~ $ cd pyshr                                                                
-    ~/pyshr $ python setup.py install                                                        
+pyshr provides two layers:
+
+- **`SharedQueue`**: a thin, close-to-the-metal wrapper around the libshr queue. It
+  supports named queues, raw byte items, typed multi-part items, blocking and
+  timed operations, events, signals, item expiration, adaptive LIFO and CoDel
+  delay control.
+- **`Queue` / `SimpleQueue`**: drop-in replacements for `multiprocessing.Queue`
+  and `multiprocessing.SimpleQueue`, built on `SharedQueue`. They carry any
+  picklable Python object.
+
+## Requirements
+
+- Linux (libshr uses POSIX shared memory and semaphores)
+- Python 3
+- [libshr](https://github.com/bkarr/libshr) 0.17.3 or later, installed with
+  `shared_q.h` on the include path and `libshr` on the library path
+- [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
+- libatomic (part of GCC's runtime). libshr uses 128-bit compare-and-swap, which
+  is provided by libatomic, so the extension module links against it.
+
+## Installation
+
+    ~ $ git clone https://github.com/bkarr/pyshr.git
+    ~ $ cd pyshr
+    ~/pyshr $ python setup.py install
+
+The build compiles a CFFI extension module, `_pyshr`, that links against
+`libshr`, `rt` and `atomic`. The C struct layouts are selected automatically for
+the platform (x86_64 or other).
+
+## Quick start
+
+### Drop-in multiprocessing queue
+
+```python
+import multiprocessing as mp
+from pyshr import Queue
+
+def worker(inq, outq):
+    for item in iter(inq.get, None):
+        outq.put(item * 2)
+
+if __name__ == '__main__':
+    inq, outq = Queue(), Queue(maxsize=100)
+    p = mp.Process(target=worker, args=(inq, outq))
+    p.start()
+    for i in range(5):
+        inq.put(i)
+    inq.put(None)
+    print([outq.get(timeout=5) for _ in range(5)])   # [0, 2, 4, 6, 8]
+    p.join()
+```
+
+To switch existing code, change `from multiprocessing import Queue` to
+`from pyshr import Queue`.
+
+### Named shared queue
+
+Producer:
+
+```python
+from pyshr import SharedQueue, SQMode
+
+q = SharedQueue('jobs', SQMode.READWRITE, 1000)   # create, max depth 1000
+q.add('hello')                                    # str is sent as UTF-8
+q.add(b'\x00\x01 raw bytes')
+```
+
+Consumer, in any other process:
+
+```python
+from pyshr import SharedQueue, SQMode
+
+q = SharedQueue('jobs', SQMode.READWRITE)         # open existing queue
+print(q.remove_wait())                            # [b'hello']
+print(q.remove_timedwait(0.5))                    # [b'\x00\x01 raw bytes']
+print(q.remove())                                 # [] when the queue is empty
+q.close()
+```
+
+Remove the queue from the system once no process needs it:
+
+```python
+SharedQueue('jobs', SQMode.READWRITE).destroy()
+```
+
+### Typed multi-part items
+
+```python
+from pyshr import SharedQueue, SQMode, SHType
+
+q = SharedQueue('typed', SQMode.READWRITE, 100)
+q.addv([42, 3.14, 'text', b'bytes',
+        (SHType.JSON_T, '{"key": "value"}'),
+        (SHType.XML_T, '<doc/>')])
+print(q.remove())
+# [42, 3.14, 'text', b'bytes', (7, '{"key": "value"}'), (8, b'<doc/>')]
+q.destroy()
+```
+
+## `Queue` and `SimpleQueue`
+
+`Queue(maxsize=0, *, ctx=None)` has the same interface and behavior as
+`multiprocessing.Queue`:
+
+| Method | Behavior |
+|---|---|
+| `put(obj, block=True, timeout=None)` | Pickle `obj` and add it; raises `queue.Full` if no room becomes available |
+| `get(block=True, timeout=None)` | Remove and unpickle the next object; raises `queue.Empty` if none arrives |
+| `put_nowait(obj)`, `get_nowait()` | Same as `put(obj, False)`, `get(False)` |
+| `qsize()`, `empty()`, `full()` | Approximate state, as in multiprocessing |
+| `close()` | No more `put`/`get` from this object; later calls raise `ValueError` |
+| `join_thread()`, `cancel_join_thread()` | No-ops (there is no feeder thread) |
+| `name` | Name of the underlying libshr queue (pyshr-specific) |
+
+`maxsize <= 0` means libshr's system maximum. `ctx` is accepted for
+compatibility and ignored. `SimpleQueue()` provides `put(obj)`, `get()`,
+`empty()` and `close()`.
+
+How it differs from `multiprocessing.Queue`:
+
+- **No feeder thread.** `put()` has written the item to shared memory when it
+  returns. Items are never lost because a process exits before a background
+  thread has flushed them, and joining a process that still has queued items
+  cannot deadlock.
+- **Lifetime.** The process that creates a queue owns it. The queue is removed
+  from the system when the owner's `Queue` object is garbage-collected or the
+  owner exits. If the owner is killed, the multiprocessing resource tracker
+  removes it. Child processes only detach when they exit.
+- **Passing to processes.** A queue can be passed to child processes with the
+  `fork`, `spawn` and `forkserver` start methods. Under `spawn` and `forkserver`
+  the child reopens the queue by name, so the owner must still be running when
+  the child starts.
+- **Threads.** `put` and `get` can be called from several threads at once.
+  Blocking calls wake every 0.1 s internally so that Ctrl-C interrupts them
+  promptly.
+- **Not provided.** `JoinableQueue` (`task_done`/`join`) is not available, and
+  `multiprocessing.Manager` and `Pool` still create their own queues internally.
+
+## `SharedQueue` reference
+
+### Creating, opening and removing
+
+| Call | Description |
+|---|---|
+| `SharedQueue(name, mode, size=0)` | Open the queue `name` if it exists and `size` is 0; otherwise create it with maximum depth `size` (0 means system maximum). Creating a name that already exists raises `ShareException`. |
+| `SharedQueue.is_valid(name)` | `True` if a queue with this name exists |
+| `close()` | Detach this process; the queue stays available to others |
+| `destroy()` | Detach and remove the queue from the system |
+
+Queue names are POSIX shared memory names; a queue `name` appears as
+`/dev/shm/name`. After `close()` or `destroy()`, any further call on the object
+raises `ShareException`.
+
+`mode` is one of:
+
+| `SQMode` | Access |
+|---|---|
+| `IMMUTABLE` | No adds or removes |
+| `READ_ONLY` | Remove items only |
+| `WRITE_ONLY` | Add items only |
+| `READWRITE` | Add and remove items |
+
+### Adding items
+
+| Method | Description |
+|---|---|
+| `add(data)` | Add one item; fails if the queue is at its depth limit |
+| `add_wait(data)` | Add, blocking while the queue is full |
+| `add_timedwait(data, time)` | Add, blocking up to `time` seconds (float) while full |
+| `addv(items)` | Add one typed multi-part item; fails if at the depth limit |
+| `addv_wait(items)` | Typed add, blocking while full |
+| `addv_timedwait(items, time)` | Typed add, blocking up to `time` seconds |
+
+`data` may be `str` (sent as UTF-8), `bytes`, `bytearray` or `memoryview`, and
+must not be empty. A failed add raises `ShareException`.
+
+`items` is a list or tuple. Each element is either a plain value whose type is
+detected automatically, or a `(SHType.X, value)` tuple that sets the type:
+
+| Python value | Stored as | Returned by `remove*` as |
+|---|---|---|
+| `int` | `INTEGER_T` (8 bytes) | `int` |
+| `float` | `FLOAT_T` (8 bytes) | `float` |
+| `str` | `ASCII_T` (UTF-8 encoded) | `str` |
+| `bytes` | `STRM_T` | `bytes` |
+| `(SHType.UTF8_T, str)` | `UTF8_T` | `str` |
+| `(SHType.JSON_T, str)` | `JSON_T` | `(SHType.JSON_T, str)` |
+| `(SHType.XML_T, str or bytes)` | `XML_T` | `(SHType.XML_T, bytes)` |
+
+`SHType` also defines `VECTOR_T`, `UTF16_T` and `STRUCT_T` for libshr
+compatibility; pyshr cannot decode items of these types.
+
+### Removing items
+
+| Method | Description |
+|---|---|
+| `remove()` | Remove the next item without blocking |
+| `remove_wait()` | Remove, blocking while the queue is empty |
+| `remove_timedwait(time)` | Remove, blocking up to `time` seconds while empty |
+
+Each returns the item as a list of its parts; an item added with `add()` comes
+back as `[bytes]`. They return `[]` when no item is available (the queue is
+empty, or the timeout expired). Several threads may remove from the same
+`SharedQueue` object at once.
+
+### Queue state
+
+| Method | Description |
+|---|---|
+| `count()` | Number of items on the queue |
+| `buffer()` | Size in bytes of the queue's shared memory buffer |
+| `call_count()` | Number of blocked remove calls |
+| `last_empty()` | `(seconds, nanoseconds)` timestamp of the last time the queue went from empty to non-empty |
+| `exceeds_idle_time(time)` | `True` if no item has been added within `time` seconds |
+
+### Events and signals
+
+libshr can report queue events, either polled or delivered as a POSIX signal.
+
+| Method | Description |
+|---|---|
+| `subscribe(event)`, `unsubscribe(event)` | Enable or disable an event; `SQEvent.ALL` covers every event |
+| `is_subscribed(event)` | `True` if the event is enabled |
+| `event()` | Return the next pending event, or `SQEvent.NONE` |
+| `event_timedwait(time)` | Wait up to `time` seconds for an event |
+| `monitor(signo)` | Register this process to receive signal `signo` when events occur |
+| `listen(signo)` | Register this process to receive `signo` when items arrive |
+| `call(signo)` | Register this process to receive `signo` when a remove blocks on an empty queue |
+| `prod()` | Wake at least one blocked caller |
+| `level(depth)` | Set the depth that raises `SQEvent.LEVEL` (also the adaptive LIFO threshold) |
+| `timelimit(time)` | Set how long an item may wait, in seconds, before `SQEvent.TIME` is raised |
+
+| `SQEvent` | Raised when |
+|---|---|
+| `INIT` | The first item is added to the queue |
+| `LIMIT` | The queue reaches its depth limit |
+| `TIME` | An item exceeds the time limit |
+| `LEVEL` | The queue reaches the depth set by `level()` |
+| `EMPTY` | The last item is removed |
+| `NONEMPTY` | An item is added to an empty queue |
+
+### Flow control
+
+| Method | Description |
+|---|---|
+| `discard(flag)`, `will_discard()` | When `True`, items older than the time limit are discarded instead of returned |
+| `clean(time)` | Remove items at the front of the queue that have waited longer than `time` seconds |
+| `limit_lifo(flag)`, `will_lifo()` | When `True`, the queue switches to LIFO order while its depth is above the `level()` threshold (adaptive LIFO) |
+| `target_delay(time)` | Set a target queueing delay in seconds and enable the CoDel algorithm |
+
+See the [libshr documentation](https://github.com/bkarr/libshr) for full details
+of these behaviors.
+
+### Errors
+
+Failures raise `pyshr.ShareException`, with the operation name and libshr's
+error text (for example `('add', 'depth limit reached')`).
+
+## Running the tests
+
+Build the extension in place, then run the tests with the build directory on
+the path:
+
+    ~/pyshr $ python setup.py build
+    ~/pyshr $ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s tests
+
+Adjust the `build/lib...` directory name for your Python version.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

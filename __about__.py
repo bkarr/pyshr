@@ -7,7 +7,7 @@ __title__ = "pyshr"
 __summary__ = 'This Python package allows access to the data structures implemented in the libshr c library.'
 __uri__ = 'https://github.com/bkarr/pyshr'
 
-__version__ = "0.3.2"
+__version__ = "0.4.0"
 __libshr_version__ = "0.17.3"
 
 __author__ = "Bryan Karr"

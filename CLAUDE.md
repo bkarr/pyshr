@@ -35,7 +35,7 @@ The build process:
 
 **pyshr_build.py**: CFFI build script that generates Python bindings
 - Defines all C structs, enums, and function signatures from libshr
-- Links against `libshr` and `rt` (POSIX realtime extensions)
+- Links against `libshr`, `rt` (POSIX realtime extensions) and `atomic`
 - Creates the `_pyshr` compiled extension module
 
 **pyshr.py**: Main Python wrapper module
@@ -47,6 +47,7 @@ The build process:
   - `SQEvent`: Event types for queue monitoring
   - `SHType`: Data type identifiers for typed vectors
   - `ShareException`: Exception class for queue errors
+  - `Queue` / `SimpleQueue`: drop-in replacements for `multiprocessing.Queue` / `multiprocessing.SimpleQueue`, built on `SharedQueue`
 
 **__about__.py**: Package metadata
 - Contains version info, both for pyshr (`__version__`) and required libshr (`__libshr_version__`)
@@ -63,10 +64,11 @@ SharedQueue supports two paradigms:
 
 ### Memory Management
 
-- `SharedQueue.__init__()` allocates internal buffers (`self.buff`, `self.buff_sz`) for remove operations
-- Buffers are freed in `close()` and `destroy()` methods
+- Remove operations use a receive buffer that libshr allocates and grows with `realloc`
+- Each thread gets its own buffer (`_RecvBuffer`, held in a `threading.local`), so concurrent removes from one `SharedQueue` are safe; `self.buff` / `self.buff_sz` are properties returning the calling thread's buffer
+- `close()` and `destroy()` free the calling thread's buffer and set the queue pointer to NULL; other threads' buffers are freed when the thread or the object goes away
+- All libshr calls go through `self._handle()`, which raises `ShareException` instead of passing a NULL queue pointer to C after close/destroy
 - Uses CFFI's `ffi.new()` for C memory allocation and automatic cleanup
-- Direct `lib.free()` calls for manually allocated buffers
 
 ### Queue Lifecycle
 
@@ -76,10 +78,23 @@ SharedQueue supports two paradigms:
 4. **Close**: `close()` - detaches from queue, preserves it for other processes
 5. **Destroy**: `destroy()` - removes queue from system
 
+### multiprocessing-compatible Queue
+
+`Queue(maxsize=0, *, ctx=None)` and `SimpleQueue()` mirror `multiprocessing.Queue` / `SimpleQueue`:
+
+- Objects are pickled with `ForkingPickler` and stored as a single STRM item; `put()` writes directly to shared memory (no feeder thread), so `join_thread()` / `cancel_join_thread()` are no-ops
+- Status mapping: `SH_ERR_LIMIT` -> `queue.Full`, `SH_ERR_EMPTY` -> `queue.Empty`; use after `close()` raises `ValueError`
+- Blocking calls wait in `_POLL_INTERVAL` (0.1 s) slices of the `*_timedwait` functions so signals such as Ctrl-C are handled promptly (libshr timeouts are relative)
+- Each queue gets a unique name `pyshr_<pid>_<uuid>`; the creating process is the owner
+- Ownership/cleanup: a `weakref.finalize` destroys the queue in the owner process only (forked children inherit the finalizer but just detach). The name is registered with `multiprocessing.resource_tracker` as `shared_memory`, so the queue is unlinked even if the owner is killed
+- Passing to child processes: `fork` inherits the mapping; `spawn`/`forkserver` pickle only `(name, maxsize)` and reopen by name in `__setstate__`, so the owner must still be alive when the child unpickles it
+- `full()` uses the stored `maxsize`, since libshr has no getter for max depth on an opened queue
+- Not provided: `JoinableQueue`; `Manager`/`Pool` still use their own queues internally
+
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.3.2)
+- `__version__`: pyshr package version (current: 0.4.0)
 - `__libshr_version__`: minimum required libshr version (current: 0.17.3)
 
 ## Platform Compatibility
@@ -90,7 +105,29 @@ The `sq_vec_s` struct has platform-specific layout:
 
 The build script (`pyshr_build.py`) automatically detects the platform using `platform.machine()` and generates the correct struct definition. This ensures binary compatibility with the compiled libshr library on each platform.
 
-## Recent Bug Fixes (v0.3.2)
+## Testing
+
+Tests use `unittest` (pytest is not required) and need the built `_pyshr` extension on the path:
+
+```bash
+PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s tests
+```
+
+`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). Tests should leave nothing behind in `/dev/shm`.
+
+## Line Endings
+
+All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.4.0
+
+1. **`Queue` / `SimpleQueue`** - Added multiprocessing-compatible queue classes
+2. **`add()` / `add_wait()` / `add_timedwait()`** - Accept `bytes`, `bytearray` and `memoryview` (previously raised `AttributeError` on bytes)
+3. **`close()` / `destroy()`** - Clear the queue pointer and receive buffer, so repeated calls or use after close raise `ShareException` instead of double-freeing or crashing
+4. **Receive buffers** - Made per-thread, so concurrent removes from one `SharedQueue` no longer share a buffer
+5. **`ShareError.text`** - Added messages for `SH_ERR_CONFLICT` and `SH_ERR_NO_MATCH` (previously `IndexError`)
+
+## Bug Fixes in v0.3.2
 
 The following bugs were fixed to ensure compatibility with libshr 0.17.3:
 
