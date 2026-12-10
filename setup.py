@@ -19,6 +19,7 @@ setup(
     license=about['__license__'],
     py_modules=['pyshr', '__init__', '__about__'],
     zip_safe=False,
+    python_requires='>=3.8',
     install_requires=['cffi >= ' + CFFI_VERSION],
     setup_requires=['cffi >= ' + CFFI_VERSION],
     cffi_modules=["pyshr_build.py:ffi"],

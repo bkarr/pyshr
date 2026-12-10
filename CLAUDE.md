@@ -10,7 +10,7 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 - **libshr**: Version 0.17.3 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
-- **Python**: Python 3 (codebase was converted from Python 2)
+- **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 - **libatomic**: Required for 128-bit atomic operations on x86_64
 
 ## Building and Installation

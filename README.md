@@ -19,7 +19,7 @@ pyshr provides two layers:
 ## Requirements
 
 - Linux (libshr uses POSIX shared memory and semaphores)
-- Python 3
+- Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
 - [libshr](https://github.com/bkarr/libshr) 0.17.3 or later, installed with
   `shared_q.h` on the include path and `libshr` on the library path
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
