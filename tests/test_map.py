@@ -5,14 +5,20 @@ Needs a libshr that includes shared_map (the future branch). Run from the
 repository root after building the extension, e.g.
     PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover tests
 """
+import gc
 import multiprocessing as mp
 import os
+import pickle
+import signal
+import subprocess
+import sys
 import threading
+import time
 import unittest
 import uuid
 
-from pyshr import (MapAttr, MapItem, SharedMap, SharedQueue, ShareConflict,
-                   ShareException, SHType, SQMode)
+from pyshr import (MapAttr, MapItem, ObjectMap, SharedMap, SharedQueue,
+                   ShareConflict, ShareException, SHType, SQMode)
 
 
 def shm_exists(name):
@@ -206,6 +212,236 @@ class SharedMapTest(unittest.TestCase):
             self.assertEqual(p.exitcode, 0)
         self.assertEqual(len(self.m), 400)
         self.assertEqual(self.m['k399'], 399)
+
+
+def _child_incr(name, count):
+    with SharedMap(name) as m:
+        for _ in range(count):
+            m.incr('n')
+
+
+def _child_object_incr(om, count):
+    for _ in range(count):
+        om.incr('n')
+        om.append('who', os.getpid())
+    om.close()
+
+
+class SharedMapConvenienceTest(unittest.TestCase):
+
+    def setUp(self):
+        self.name = 'pyshr_test_map_%s' % uuid.uuid4().hex
+        self.m = SharedMap(self.name)
+
+    def tearDown(self):
+        if SharedMap.is_valid(self.name):
+            SharedMap(self.name).destroy()
+        self.assertFalse(shm_exists(self.name))
+
+    def test_context_manager_closes(self):
+        with SharedMap(self.name) as m:
+            m['k'] = 1
+        with self.assertRaises(ShareException):
+            m.get('k')
+        with SharedMap(self.name) as m:
+            m.destroy()             # exit after destroy must not raise
+        self.assertFalse(shm_exists(self.name))
+
+    def test_queue_context_manager_closes(self):
+        name = self.name + 'q'
+        with SharedQueue(name, SQMode.READWRITE, 4) as q:
+            q.add(b'x')
+        with self.assertRaises(ShareException):
+            q.count()
+        SharedQueue(name, SQMode.READWRITE).destroy()
+
+    def test_get_value_pop_setdefault(self):
+        self.assertEqual(self.m.get_value('k', 'dflt'), 'dflt')
+        self.assertEqual(self.m.setdefault('k', 'first'), 'first')
+        self.assertEqual(self.m.setdefault('k', 'second'), 'first')
+        self.assertEqual(self.m.get_value('k'), 'first')
+        self.assertEqual(self.m.pop('k'), 'first')
+        self.assertEqual(self.m.pop('k', None), None)
+        with self.assertRaises(KeyError):
+            self.m.pop('k')
+        self.assertEqual(self.m.setdefault('v', [1, 'a']), [1, 'a'])
+        self.assertEqual(self.m['v'], [1, 'a'])
+
+    def test_put_many(self):
+        self.m.put_many({'a': 1, 'b': b'2'}, c=3.5)
+        self.m.put_many([('d', 'four')])
+        self.assertEqual([self.m[k] for k in 'abcd'], [1, b'2', 3.5, 'four'])
+
+    def test_modify_incr_append(self):
+        with self.assertRaises(KeyError):
+            self.m.modify('n', lambda v: v + 1)
+        self.assertEqual(self.m.incr('n'), 1)
+        self.assertEqual(self.m.incr('n', 10), 11)
+        self.assertEqual(self.m.modify('n', lambda v: v * 2), 22)
+        self.m.append('l', 'a')
+        self.m.append('l', 2)
+        self.assertEqual(self.m['l'], ['a', 2])
+        self.m.putv('d', ['k', 1], SHType.DICT_T)
+        self.m.append('d', 'k2')
+        self.assertEqual(self.m.get('d').type, SHType.DICT_T)
+
+    def test_incr_from_threads_is_exact(self):
+        def work():
+            for _ in range(1000):
+                self.m.incr('n')
+        threads = [threading.Thread(target=work) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(self.m['n'], 8000)
+
+    def test_incr_from_processes_is_exact(self):
+        ctx = mp.get_context('spawn')
+        procs = [ctx.Process(target=_child_incr, args=(self.name, 500))
+                 for _ in range(4)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(30)
+            self.assertEqual(p.exitcode, 0)
+        self.assertEqual(self.m['n'], 2000)
+
+
+class ObjectMapTest(unittest.TestCase):
+
+    def test_objects_round_trip(self):
+        om = ObjectMap()
+        value = {'list': [1, (2, 3)], 'set': {4}, 'none': None, 'f': 1.5}
+        om['x'] = value
+        om[b'y'] = None
+        self.assertEqual(om['x'], value)
+        self.assertIsNone(om[b'y'])
+        self.assertIn('y', om)
+        self.assertEqual(len(om), 2)
+        del om['y']
+        with self.assertRaises(KeyError):
+            om['y']
+        with self.assertRaises(KeyError):
+            del om['y']
+
+    def test_dict_methods(self):
+        om = ObjectMap()
+        self.assertEqual(om.get('k', 'd'), 'd')
+        self.assertIsNone(om.setdefault('k'))
+        self.assertIsNone(om.setdefault('k', 5))
+        self.assertIsNone(om.pop('k'))
+        self.assertEqual(om.pop('k', 7), 7)
+        with self.assertRaises(KeyError):
+            om.pop('k')
+        om.update({'a': [1]}, b={'x': 1})
+        om.update([('c', (1, 2))])
+        self.assertEqual((om['a'], om['b'], om['c']), ([1], {'x': 1}, (1, 2)))
+
+    def test_modify_incr_append(self):
+        om = ObjectMap()
+        self.assertEqual(om.incr('n'), 1)
+        self.assertEqual(om.incr('n', 2.5), 3.5)
+        self.assertEqual(om.append('l', 'a'), ['a'])
+        self.assertEqual(om.append('l', None), ['a', None])
+        self.assertEqual(om.modify('s', lambda v: v | {2}, {1}), {1, 2})
+        with self.assertRaises(KeyError):
+            om.modify('missing', lambda v: v)
+
+    def test_rejects_values_not_stored_by_object_map(self):
+        om = ObjectMap()
+        raw = SharedMap(om.name)
+        raw.putv('k', [1, 2])
+        raw.close()
+        with self.assertRaises(ShareException):
+            om['k']
+
+    def test_closed_map_raises_value_error(self):
+        om = ObjectMap()
+        om.close()
+        om.close()
+        with self.assertRaises(ValueError):
+            om['k'] = 1
+
+    def test_owner_destroys_on_collect(self):
+        om = ObjectMap()
+        name = om.name
+        self.assertTrue(shm_exists(name))
+        del om
+        gc.collect()
+        self.assertFalse(shm_exists(name))
+
+    def test_with_block_and_destroy(self):
+        with ObjectMap() as om:
+            om['k'] = 1
+            name = om.name
+        self.assertTrue(shm_exists(name))     # owner keeps it until collected
+        del om
+        gc.collect()
+        self.assertFalse(shm_exists(name))
+        om = ObjectMap()
+        om.destroy()
+        self.assertFalse(shm_exists(om.name))
+        with self.assertRaises(ValueError):
+            om['k']
+
+    def test_named_map_outlives_object(self):
+        name = 'pyshr_test_objmap_%s' % uuid.uuid4().hex
+        om = ObjectMap(name=name)
+        om['k'] = [1]
+        del om
+        gc.collect()
+        self.assertTrue(shm_exists(name))
+        with ObjectMap(name=name) as again:
+            self.assertEqual(again['k'], [1])
+            again.destroy()
+        self.assertFalse(shm_exists(name))
+
+    def test_pickle_reopens_in_same_process(self):
+        om = ObjectMap()
+        om2 = pickle.loads(pickle.dumps(om))
+        om['k'] = 'v'
+        self.assertEqual(om2['k'], 'v')
+        om2.close()
+        self.assertTrue(shm_exists(om.name))
+
+    def _shared_with_children(self, method):
+        ctx = mp.get_context(method)
+        om = ObjectMap()
+        procs = [ctx.Process(target=_child_object_incr, args=(om, 100))
+                 for _ in range(4)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(30)
+            self.assertEqual(p.exitcode, 0)
+        self.assertEqual(om['n'], 400)
+        self.assertEqual(sorted(set(om['who'])), sorted(p.pid for p in procs))
+        self.assertEqual(len(om['who']), 400)
+        self.assertTrue(shm_exists(om.name))   # children must not destroy it
+
+    def test_fork(self):
+        self._shared_with_children('fork')
+
+    def test_spawn(self):
+        self._shared_with_children('spawn')
+
+    def test_owner_crash_is_cleaned_by_resource_tracker(self):
+        p = subprocess.Popen(
+            [sys.executable, '-c',
+             'import os, pyshr\n'
+             'om = pyshr.ObjectMap()\n'
+             'om["k"] = 1\n'
+             'print(om.name, flush=True)\n'
+             'os.kill(os.getpid(), 9)\n'],
+            stdout=subprocess.PIPE, text=True)
+        name = p.stdout.readline().strip()
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, -signal.SIGKILL)
+        deadline = time.monotonic() + 10
+        while shm_exists(name) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(shm_exists(name))
 
 
 class SHTypeTest(unittest.TestCase):

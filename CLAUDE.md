@@ -59,6 +59,7 @@ The build process:
   - `SHType`: Data type identifiers for typed vectors
   - `ShareException`: Exception class for queue errors
   - `Queue` / `SimpleQueue`: drop-in replacements for `multiprocessing.Queue` / `multiprocessing.SimpleQueue`, built on `SharedQueue`
+  - `ObjectMap`: `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership/cleanup model
   - `SharedMap`: wrapper for libshr's `shared_map`, returning `MapItem(value, token, type)` / `MapAttr(type, length, fields, token)`; `ShareConflict` (a `ShareException`) carries the current `MapItem` when a token-checked operation fails
 - Module-level `_to_vector()` / `_to_list()` convert between Python values and `sh_vec_s` parts; `SharedQueue` and `SharedMap` share them
 
@@ -98,7 +99,16 @@ SharedQueue supports two paradigms:
 - libshr returns the replaced or removed value from put/update/remove/delete and the conflicting value on `SH_ERR_CONFLICT`; the wrapper returns these as `MapItem`. `put` of a new key returns `MapItem(None, token, None)`
 - Status mapping: `SH_ERR_NO_MATCH`/`SH_ERR_EMPTY` -> `None` from get/get_attr/get_select/remove and `KeyError` from update/delete; `SH_ERR_CONFLICT` -> `ShareConflict`; `SH_ERR_BOUNDS` -> `IndexError`
 - Per-thread receive buffers and close/destroy handling work as for `SharedQueue` (`self.pm` is the `shr_map_s *[1]`)
+- Conveniences: `get_value`, `pop`, `setdefault` (atomic via add), `put_many` (dict-style bulk put; `update` is taken by libshr's token-checked update), `modify`/`incr`/`append`, and `with` (closes unless already closed). `SharedQueue` also has `with`
+- `modify` is the module-level `_modify()` compare-and-swap loop: `get`, `fn(value)`, then `_store('update', ..., token)`, retrying on `ShareConflict` or `KeyError`, or `_store('add', ...)` with `fn(default)` for an absent key. Encoding and decoding go through `_encode(value, item)` / `_decode(item)`, which `ObjectMap` replaces with pickling. A list result is stored as parts, keeping the replaced value's `repr`
+- No iteration: libshr has no way to list a map's keys
 - `get_select(length=None)` calls `get_attr` first to find the field length (libshr allocates `length` bytes up front), so it is two lookups
+
+### ObjectMap
+
+- `ObjectMap(max_size=0, *, name=None)`: values pickled with `ForkingPickler` and stored as one OBJ part via `SharedMap.put/add/update`; values not stored this way raise `ShareException` on read
+- `name=None` creates `pyshr_map_<pid>_<uuid>` owned like `Queue` (`weakref.finalize` destroys in the owner only; registered with `resource_tracker` as `shared_memory`; pickles as `(name, max_size)` and reopens in `__setstate__`). A given `name` opens or creates a persistent, unowned map
+- Dict methods (`get`, `pop`, `setdefault`, `update`) follow `dict`; `modify`/`incr`/`append` use `_modify()` with pickling encode/decode. `close()` matches `Queue.close()`; `destroy()` removes the map now and detaches the finalizer; use after close/destroy raises `ValueError`
 
 ### multiprocessing-compatible Queue
 
@@ -135,7 +145,7 @@ Tests use `unittest` (pytest is not required) and need the built `_pyshr` extens
 PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s tests
 ```
 
-`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). `tests/test_map.py` covers `SharedMap` (typed and multi-part values, tokens and conflicts, select/attr, eviction, threads, processes) and the renamed `SHType` values. Tests should leave nothing behind in `/dev/shm`. The owner-crash test prints a resource_tracker "leaked shared_memory" warning; that is expected.
+`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). `tests/test_map.py` covers `SharedMap` (typed and multi-part values, tokens and conflicts, select/attr, eviction, threads, processes, conveniences and exact `incr` under thread and process contention), `ObjectMap` (dict methods, ownership, named maps, fork/spawn, owner-crash cleanup) and the renamed `SHType` values. Tests should leave nothing behind in `/dev/shm`. The two owner-crash tests (queue and `ObjectMap`) each print a resource_tracker "leaked shared_memory" warning; that is expected.
 
 ## Line Endings
 

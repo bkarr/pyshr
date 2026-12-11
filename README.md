@@ -7,7 +7,7 @@ Processes can then pass messages to each other through a named queue, or share
 key/value data through a named map, held in shared memory without a broker or
 sockets.
 
-pyshr provides three parts:
+pyshr provides four parts:
 
 - **`SharedQueue`**: a thin, close-to-the-metal wrapper around the libshr queue. It
   supports named queues, raw byte items, typed multi-part items, blocking and
@@ -17,7 +17,10 @@ pyshr provides three parts:
   and `multiprocessing.SimpleQueue`, built on `SharedQueue`. They carry any
   picklable Python object.
 - **`SharedMap`**: a wrapper around the libshr map, with add, put, get, remove
-  and token-checked update and delete, plus `dict`-style access.
+  and token-checked update and delete, plus `dict`-style access and atomic
+  read-modify-write helpers (`modify`, `incr`, `append`).
+- **`ObjectMap`**: a `dict`-like map of any picklable Python objects, built on
+  `SharedMap`, with `Queue`'s ownership and cleanup and the same atomic helpers.
 
 ## Requirements
 
@@ -369,7 +372,74 @@ value safely when other processes may write it too, `get()` it, then
 | `len(m)` | `count()` |
 
 A multi-part value with one part reads back from `m[key]` the same as a single
-value.
+value. There is no iteration (`keys()`, `items()`, `for k in m`): libshr cannot
+list the keys of a map.
+
+### Conveniences
+
+| Method | Description |
+|---|---|
+| `get_value(key, default=None)` | The value as `m[key]` returns it, or `default` if `key` is absent |
+| `pop(key[, default])` | Remove `key` and return its value. Returns `default` if `key` is absent, or raises `KeyError` if no default was given |
+| `setdefault(key, default)` | Return the value of `key`, first adding `default` if `key` is absent. Atomic |
+| `put_many(other=(), **kwargs)` | `put` each pair of a mapping or iterable of pairs, like `dict.update()` (named differently because `update()` is the token-checked replace) |
+| `modify(key, fn[, default])` | Atomically replace the value with `fn(value)` and return the new value. If `key` is absent, add `fn(default)`, or raise `KeyError` if no default was given |
+| `incr(key, n=1, default=0)` | Atomically add `n` to a number and return the result |
+| `append(key, part)` | Atomically add `part` to the end of the value, which becomes a multi-part value |
+| `with SharedMap(...) as m:` | Closes the map at the end of the block, unless it was already closed or destroyed |
+
+`modify()` reads the value and its token, calls `fn`, and writes the result with
+`update()`. If another process or thread wrote the key in between, it reads
+again and calls `fn` again, so `fn` may run more than once and should have no
+side effects. A list returned by `fn` is stored as a multi-part value, keeping
+the `repr` of the value it replaces. `SharedQueue` also supports `with`.
+
+## `ObjectMap`
+
+`ObjectMap` is a `dict`-like map whose values are any picklable Python objects.
+Each value is pickled with `ForkingPickler`, as `Queue` does, and stored as one
+byte object in a `SharedMap`.
+
+```python
+import multiprocessing as mp
+from pyshr import ObjectMap
+
+def worker(results, n):
+    results[f'square{n}'] = {'n': n, 'square': n * n}
+    results.incr('done')
+
+if __name__ == '__main__':
+    results = ObjectMap()
+    procs = [mp.Process(target=worker, args=(results, n)) for n in range(4)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join()
+    print(results['done'], results['square3'])
+```
+
+| Call | Description |
+|---|---|
+| `ObjectMap(max_size=0)` | Create a private map owned by this process |
+| `ObjectMap(max_size=0, name=name)` | Open or create the named map `name`, which persists until `destroy()` |
+| `m[key]`, `m[key] = v`, `del m[key]`, `key in m`, `len(m)` | As for `dict` |
+| `get(key, default=None)`, `pop(key[, default])`, `setdefault(key, default=None)`, `update(other=(), **kwargs)` | As for `dict`. `setdefault` is atomic |
+| `modify(key, fn[, default])`, `incr(key, n=1, default=0)` | Atomic read-modify-write, as for `SharedMap` |
+| `append(key, item)` | Atomically append `item` to the list at `key` and return the new list. An absent key gets `[item]` |
+| `close()` | No further use from this process. A non-owner detaches now. The owner keeps the map for others until its `ObjectMap` is collected |
+| `destroy()` | Remove the map from the system now |
+| `name` | Name of the underlying map |
+
+Keys are `str` or bytes-like, as for `SharedMap`. A private map follows
+`Queue`'s lifecycle: the creating process owns it and destroys it when its
+`ObjectMap` is garbage collected or the process exits, and the multiprocessing
+resource tracker removes it if the owner is killed. Children inherit it with
+`fork`. With `spawn` or `forkserver`, only its name is pickled and the child
+reopens it, so the owner must still be alive. A `with` block calls `close()`.
+Use after `close()` raises `ValueError`.
+
+Unpickling can run arbitrary code, so share an `ObjectMap` only with processes
+you trust, as for `multiprocessing.Queue`. There is no iteration over keys.
 
 ## Running the tests
 

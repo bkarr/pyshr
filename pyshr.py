@@ -24,7 +24,7 @@ __all__ = [
     "__title__", "__summary__", "__uri__", "__version__", "__author__",
     "__email__", "__license__", "__libshr_version__", 'ShareException',
     'ShareConflict', 'SHType', 'SQMode', 'SQEvent', 'SharedQueue', 'Queue',
-    'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr'
+    'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr', 'ObjectMap'
 ]
 
 
@@ -354,6 +354,13 @@ class SharedQueue:
             return bytes(data)
         raise ShareException(op, 'incompatible data type', data)
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.pq[0] != ffi.NULL:
+            self.close()
+
     def destroy(self):
         ''' destroy queue
         '''
@@ -672,6 +679,43 @@ class SharedQueue:
         if status:
             raise ShareException('target_delay', ShareError.text[status])
 
+_MISSING = object()
+
+
+def _plain(parts):
+    ''' a single part as itself, several as a list '''
+    return parts[0] if len(parts) == 1 else parts
+
+
+def _modify(m, key, fn, default, encode=None, decode=None):
+    ''' compare-and-swap loop on SharedMap m: replace the value of key with
+        fn(value) using its state token, retrying if another writer got
+        there first; encode(value, item) gives (value, parts, repr) to
+        store and decode(item) the value to pass to fn
+    '''
+    encode = encode or m._encode
+    decode = decode or m._decode
+    while True:
+        item = m.get(key)
+        if item is None:
+            if default is _MISSING:
+                raise KeyError(key)
+            new = fn(default)
+            value, parts, repr = encode(new, None)
+            try:
+                m._store('add', key, value, parts, repr)
+                return new
+            except ShareConflict:
+                continue
+        new = fn(decode(item))
+        value, parts, repr = encode(new, item)
+        try:
+            m._store('update', key, value, parts, repr, item.token)
+            return new
+        except (ShareConflict, KeyError):
+            continue
+
+
 MapItem = namedtuple('MapItem', ['value', 'token', 'type'])
 MapItem.__doc__ = ''' value held by a SharedMap key
 
@@ -967,6 +1011,89 @@ class SharedMap:
             raise ShareException('count', 'count failed')
         return int(n)
 
+    # conveniences built on the operations above
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.pm[0] != ffi.NULL:
+            self.close()
+
+    def _encode(self, value, item):
+        ''' (value, parts, repr) for _store; a list is stored as parts,
+            keeping the repr of the multi-part value it replaces
+        '''
+        if isinstance(value, list):
+            repr = SHType.TUPLE_T
+            if item is not None and item.value and len(item.value) > 1:
+                repr = item.type
+            return value, True, repr
+        return value, False, 0
+
+    @staticmethod
+    def _decode(item):
+        return _plain(item.value)
+
+    def get_value(self, key, default=None):
+        ''' value of key as m[key] returns it, or default if absent '''
+        item = self.get(key)
+        return default if item is None else self._decode(item)
+
+    def pop(self, key, default=_MISSING):
+        ''' remove key and return its value, or default if absent
+            raises KeyError if key is absent and no default is given
+        '''
+        item = self.remove(key)
+        if item is None:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        return self._decode(item)
+
+    def setdefault(self, key, default):
+        ''' value of key, first adding default if key is absent (atomic) '''
+        while True:
+            try:
+                value, parts, repr = self._encode(default, None)
+                self._store('add', key, value, parts, repr)
+                return default
+            except ShareConflict as exc:
+                if exc.current.value is not None:
+                    return self._decode(exc.current)
+
+    def put_many(self, other=(), **kwargs):
+        ''' put every key/value pair of a mapping or iterable of pairs, and of
+            kwargs, like dict.update() (each put is atomic, the whole is not)
+        '''
+        pairs = other.items() if hasattr(other, 'items') else other
+        for key, value in pairs:
+            self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+    def modify(self, key, fn, default=_MISSING):
+        ''' atomically replace the value of key with fn(value), returns it
+
+            fn may be called more than once: if another writer changes the
+            value between the read and the write, the write is retried with
+            the new value. If key is absent, fn(default) is added; with no
+            default, KeyError is raised.
+        '''
+        return _modify(self, key, fn, default)
+
+    def incr(self, key, n=1, default=0):
+        ''' atomically add n to the number at key, returns the new value '''
+        return self.modify(key, lambda value: value + n, default)
+
+    def append(self, key, part):
+        ''' atomically add part to the end of the value of key, which becomes
+            a multi-part value; an absent key gets a value of just part
+        '''
+        def add_part(value):
+            return (value if isinstance(value, list) else [value]) + [part]
+        return self.modify(key, add_part, [])
+
     # dict-style access: a single-part value is returned as the part itself
 
     def __len__(self):
@@ -987,6 +1114,194 @@ class SharedMap:
     def __delitem__(self, key):
         if self.remove(key) is None:
             raise KeyError(key)
+
+
+class ObjectMap:
+    ''' map of keys to any picklable Python objects, backed by SharedMap
+
+        Keys are str or bytes-like, as for SharedMap. Values are pickled with
+        ForkingPickler and stored as byte objects, so a map written by one
+        process can be read by any other that can unpickle its values. As
+        with multiprocessing.Queue, only share a map with processes you trust:
+        unpickling can run arbitrary code.
+
+        ObjectMap(max_size) creates a private map, owned like a pyshr.Queue:
+        the owner destroys it when its ObjectMap is garbage collected or the
+        owner exits, and the multiprocessing resource tracker removes it if
+        the owner dies. Other processes get it by inheriting it (fork) or as
+        a pickled argument (spawn, forkserver), which reopens it by name.
+
+        ObjectMap(max_size, name=name) opens or creates a named map instead,
+        which outlives every process until destroy() is called.
+
+        There is no iteration: libshr cannot list the keys of a map.
+    '''
+
+    def __init__(self, max_size=0, *, name=None):
+        ''' max_size - memory limit in bytes (a multiple of 4096) at which
+                       least recently written values are evicted, 0 for none
+            name - open or create this named map instead of a private one
+        '''
+        if name is None:
+            name = 'pyshr_map_%d_%s' % (os.getpid(), uuid.uuid4().hex)
+            sm = SharedMap(name, max_size)
+            resource_tracker.register('/' + name, 'shared_memory')
+            owner = True
+        else:
+            sm = SharedMap(name, max_size)
+            owner = False
+        self._setup(sm, name, max_size, owner)
+
+    def _setup(self, sm, name, max_size, owner):
+        self._sm = sm
+        self._name = name
+        self._max_size = max_size
+        self._closed = False
+        self._owner = owner
+        self._finalizer = weakref.finalize(
+            self, ObjectMap._finalize, sm, name, os.getpid() if owner else None)
+
+    @staticmethod
+    def _finalize(sm, name, owner_pid):
+        # forked children inherit the finalizer, so only the owning
+        # process destroys the map; everyone else just detaches
+        try:
+            if owner_pid == os.getpid():
+                if sm.pm[0] != ffi.NULL:
+                    sm.destroy()
+                resource_tracker.unregister('/' + name, 'shared_memory')
+            elif sm.pm[0] != ffi.NULL:
+                sm.close()
+        except ShareException:
+            pass
+
+    def __getstate__(self):
+        return (self._name, self._max_size)
+
+    def __setstate__(self, state):
+        name, max_size = state
+        if not SharedMap.is_valid(name):
+            raise ShareException('ObjectMap', 'map no longer exists', name)
+        self._setup(SharedMap(name), name, max_size, owner=False)
+
+    def __repr__(self):
+        return '<pyshr.ObjectMap %s>' % self._name
+
+    @property
+    def name(self):
+        ''' name of the underlying libshr map '''
+        return self._name
+
+    def _map(self):
+        if self._closed:
+            raise ValueError('ObjectMap %r is closed' % self)
+        return self._sm
+
+    @staticmethod
+    def _encode(value, item):
+        return bytes(ForkingPickler.dumps(value)), False, 0
+
+    @staticmethod
+    def _decode(item):
+        if len(item.value) != 1 or not isinstance(item.value[0], bytes):
+            raise ShareException('ObjectMap', 'value was not stored by ObjectMap')
+        return ForkingPickler.loads(item.value[0])
+
+    def __getitem__(self, key):
+        item = self._map().get(key)
+        if item is None:
+            raise KeyError(key)
+        return self._decode(item)
+
+    def __setitem__(self, key, value):
+        self._map().put(key, self._encode(value, None)[0])
+
+    def __delitem__(self, key):
+        if self._map().remove(key) is None:
+            raise KeyError(key)
+
+    def __contains__(self, key):
+        return key in self._map()
+
+    def __len__(self):
+        return len(self._map())
+
+    def get(self, key, default=None):
+        ''' value of key, or default if absent '''
+        item = self._map().get(key)
+        return default if item is None else self._decode(item)
+
+    def pop(self, key, default=_MISSING):
+        ''' remove key and return its value, or default if absent
+            raises KeyError if key is absent and no default is given
+        '''
+        item = self._map().remove(key)
+        if item is None:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        return self._decode(item)
+
+    def setdefault(self, key, default=None):
+        ''' value of key, first adding default if key is absent (atomic) '''
+        try:
+            self._map().add(key, self._encode(default, None)[0])
+            return default
+        except ShareConflict as exc:
+            return self._decode(exc.current)
+
+    def update(self, other=(), **kwargs):
+        ''' like dict.update(); each put is atomic, the whole is not '''
+        pairs = other.items() if hasattr(other, 'items') else other
+        for key, value in pairs:
+            self[key] = value
+        for key, value in kwargs.items():
+            self[key] = value
+
+    def modify(self, key, fn, default=_MISSING):
+        ''' atomically replace the value of key with fn(value), returns it
+
+            fn may be called more than once: if another writer changes the
+            value between the read and the write, the write is retried with
+            the new value. If key is absent, fn(default) is added; with no
+            default, KeyError is raised.
+        '''
+        return _modify(self._map(), key, fn, default, self._encode, self._decode)
+
+    def incr(self, key, n=1, default=0):
+        ''' atomically add n to the value of key, returns the new value '''
+        return self.modify(key, lambda value: value + n, default)
+
+    def append(self, key, item):
+        ''' atomically append item to the list at key, returns the new list;
+            an absent key gets [item]
+        '''
+        return self.modify(key, lambda value: list(value) + [item], [])
+
+    def close(self):
+        ''' no more use from this process; a non-owner detaches now, the
+            owner keeps the map alive for others until it is collected
+        '''
+        if self._closed:
+            return
+        self._closed = True
+        if not self._owner:
+            self._finalizer()
+
+    def destroy(self):
+        ''' remove the map from the system now, from any process '''
+        sm = self._map()
+        self._closed = True
+        sm.destroy()
+        if self._owner:
+            resource_tracker.unregister('/' + self._name, 'shared_memory')
+        self._finalizer.detach()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
 
 
 # longest single blocking call into libshr, so that signals such as
