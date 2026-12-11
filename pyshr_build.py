@@ -1,39 +1,51 @@
 from cffi import FFI
+import os
 import platform
 
 ffi = FFI()
 
+# Build against a libshr that is not installed system-wide by pointing these
+# at its include/ and lib/ directories (the lib directory is also recorded as
+# the runtime search path, so the extension finds that libshr.so when loaded)
+_include = os.environ.get("PYSHR_LIBSHR_INCLUDE")
+_libdir = os.environ.get("PYSHR_LIBSHR_LIBDIR")
+
 ffi.set_source("_pyshr",
     """
+        #include <shared.h>
         #include <shared_q.h>
+        #include <shared_map.h>
         #include <time.h>
         #include <stdlib.h>
     """,
-    libraries=["shr", "rt", "atomic"]
+    libraries=["shr", "rt", "atomic"],
+    include_dirs=[_include] if _include else [],
+    library_dirs=[_libdir] if _libdir else [],
+    runtime_library_dirs=[_libdir] if _libdir else [],
 )
 
-# Detect platform to conditionally define sq_vec_s struct
+# Detect platform to conditionally define sh_vec_s struct
 # On x86_64, the struct has a padding field for alignment
 is_x86_64 = platform.machine() in ('x86_64', 'AMD64')
 
 if is_x86_64:
-    sq_vec_typedef = """
-typedef struct sq_vec
+    sh_vec_typedef = """
+typedef struct sh_vec
 {
     uint32_t _zeroes_;      // pad for alignment
     sh_type_e type;         // type of data in vector
     size_t len;             // length of data
     void *base;             // pointer to vector data
-} sq_vec_s;
+} sh_vec_s;
 """
 else:
-    sq_vec_typedef = """
-typedef struct sq_vec
+    sh_vec_typedef = """
+typedef struct sh_vec
 {
     sh_type_e type;         // type of data in vector
     size_t len;             // length of data
     void *base;             // pointer to vector data
-} sq_vec_s;
+} sh_vec_s;
 """
 
 ffi.cdef("""
@@ -63,6 +75,7 @@ typedef enum
     SH_ERR_SYS,             // system error
     SH_ERR_CONFLICT,        // update conflict
     SH_ERR_NO_MATCH,        // no match found for key
+    SH_ERR_BOUNDS,          // exceeds data bounds
     SH_ERR_MAX
 } sh_status_e;
 
@@ -90,18 +103,17 @@ typedef enum
 
 typedef enum
 {
-    SH_VECTOR_T = 0,        // vector of multiple types
-    SH_STRM_T,              // unspecified byte stream
+    SH_TUPLE_T = 0,         // tuple of multiple types
+    SH_OBJ_T,               // unspecified byte object
     SH_INTEGER_T,           // integer data type determined by length
     SH_FLOAT_T,             // floating point type determined by length
     SH_ASCII_T,             // ascii string (char values 0-127)
     SH_UTF8_T,              // utf-8 string
-    SH_UTF16_T,             // utf-16 string
+    SH_DICT_T,              // key/value pairs
     SH_JSON_T,              // json string
     SH_XML_T,               // xml string
-    SH_STRUCT_T,            // binary struct
 } sh_type_e;
-""" + sq_vec_typedef + """
+""" + sh_vec_typedef + """
 
 typedef struct  sq_item
 {
@@ -113,7 +125,7 @@ typedef struct  sq_item
     void *buffer;               // pointer to data buffer
     size_t buf_size;            // size of buffer
     int vcount;                 // vector count
-    sq_vec_s *vector;           // array of vectors
+    sh_vec_s *vector;           // array of vector fields
 } sq_item_s;
 
 extern sh_status_e shr_q_create(
@@ -183,22 +195,25 @@ extern sh_status_e shr_q_add_timedwait(
 
 extern sh_status_e shr_q_addv(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 );
 
 
 extern sh_status_e shr_q_addv_wait(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
-    int vcnt            // count of vector array -- must be >= 1
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
+    int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr      // type represented by vector
 );
 
 
 extern sh_status_e shr_q_addv_timedwait(
     shr_q_s *q,         // pointer to queue struct -- not NULL
-    sq_vec_s *vector,   // pointer to vector of items -- not NULL
+    sh_vec_s *vector,   // pointer to vector of items -- not NULL
     int vcnt,           // count of vector array -- must be >= 1
+    sh_type_e repr,             // type represented by vector
     struct timespec *timeout    // timeout value -- not NULL
 );
 
@@ -344,6 +359,59 @@ extern sh_status_e shr_q_target_delay(
 extern bool shr_q_is_valid(
     char const * const name // name of q as a null terminated string -- not NULL
 );
+
+typedef struct shr_map shr_map_s;
+
+typedef struct  sm_item
+{
+    sh_status_e status;         // returned status
+    long token;                 // state token
+    sh_type_e type;             // data type
+    size_t vlength;             // length of data being returned
+    void *value;                // pointer to data value being returned
+    void *buffer;               // pointer to data buffer
+    size_t buf_size;            // size of buffer
+    int vcount;                 // vector count
+    sh_vec_s *vector;           // array of vectors
+} sm_item_s;
+
+extern long shr_map_count(shr_map_s *map);
+extern sh_status_e shr_map_create(shr_map_s **map, char const * const name,
+                                  size_t max_size);
+extern sh_status_e shr_map_open(shr_map_s **map, char const * const name);
+extern sh_status_e shr_map_close(shr_map_s **map);
+extern sh_status_e shr_map_destroy(shr_map_s **map);
+extern bool shr_map_is_valid(char const * const name);
+
+extern sm_item_s shr_map_add(shr_map_s *map, uint8_t *key, size_t klength,
+                             void *value, size_t vlength,
+                             void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_addv(shr_map_s *map, uint8_t *key, size_t klength,
+                              sh_vec_s *vector, int vcnt, sh_type_e repr,
+                              void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_put(shr_map_s *map, uint8_t *key, size_t klength,
+                             void *value, size_t vlength,
+                             void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_putv(shr_map_s *map, uint8_t *key, size_t klength,
+                              sh_vec_s *vector, int vcnt, sh_type_e repr,
+                              void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_update(shr_map_s *map, uint8_t *key, size_t klength,
+                                void *value, size_t vlength,
+                                void **buffer, size_t *buff_size, long token);
+extern sm_item_s shr_map_updatev(shr_map_s *map, uint8_t *key, size_t klength,
+                                 sh_vec_s *vector, int vcnt, sh_type_e repr,
+                                 void **buffer, size_t *buff_size, long token);
+extern sm_item_s shr_map_get(shr_map_s *map, uint8_t *key, size_t klength,
+                             void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_get_select(shr_map_s *map, uint8_t *key, size_t klength,
+                                    int field, size_t offset, size_t length,
+                                    void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_get_attr(shr_map_s *map, uint8_t *key, size_t klength,
+                                  void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_remove(shr_map_s *map, uint8_t *key, size_t klength,
+                                void **buffer, size_t *buff_size);
+extern sm_item_s shr_map_delete(shr_map_s *map, uint8_t *key, size_t klength,
+                                void **buffer, size_t *buff_size, long token);
 """)
 
 if __name__ == "__main__":

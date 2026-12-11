@@ -2,11 +2,12 @@
 
 Python bindings for [libshr](https://github.com/bkarr/libshr), a C library of
 lock-free data structures in POSIX shared memory. pyshr exposes libshr's shared
-queue to Python through [CFFI](https://cffi.readthedocs.io/). Processes can then
-pass messages to each other through a named queue held in shared memory,
-without a broker or sockets.
+queue and shared map to Python through [CFFI](https://cffi.readthedocs.io/).
+Processes can then pass messages to each other through a named queue, or share
+key/value data through a named map, held in shared memory without a broker or
+sockets.
 
-pyshr provides two layers:
+pyshr provides three parts:
 
 - **`SharedQueue`**: a thin, close-to-the-metal wrapper around the libshr queue. It
   supports named queues, raw byte items, typed multi-part items, blocking and
@@ -15,13 +16,16 @@ pyshr provides two layers:
 - **`Queue` / `SimpleQueue`**: drop-in replacements for `multiprocessing.Queue`
   and `multiprocessing.SimpleQueue`, built on `SharedQueue`. They carry any
   picklable Python object.
+- **`SharedMap`**: a wrapper around the libshr map, with add, put, get, remove
+  and token-checked update and delete, plus `dict`-style access.
 
 ## Requirements
 
 - Linux (libshr uses POSIX shared memory and semaphores)
 - Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
-- [libshr](https://github.com/bkarr/libshr) 0.17.3 or later, installed with
-  `shared_q.h` on the include path and `libshr` on the library path
+- [libshr](https://github.com/bkarr/libshr) 0.19.0 or later (currently its
+  `future` branch), installed with `shared.h`, `shared_q.h` and `shared_map.h`
+  on the include path and `libshr` on the library path
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
 - libatomic (part of GCC's runtime). libshr uses 128-bit compare-and-swap, which
   is provided by libatomic, so the extension module links against it.
@@ -35,6 +39,12 @@ pyshr provides two layers:
 The build compiles a CFFI extension module, `_pyshr`, that links against
 `libshr`, `rt` and `atomic`. The C struct layouts are selected automatically for
 the platform (x86_64 or other).
+
+To build against a libshr that is not installed system-wide, point the build at
+its `include` and `lib` directories. The `lib` directory is also recorded as the
+extension's runtime library path:
+
+    ~/pyshr $ PYSHR_LIBSHR_INCLUDE=~/libshr/include PYSHR_LIBSHR_LIBDIR=~/libshr/lib python setup.py build
 
 ## Quick start
 
@@ -191,13 +201,15 @@ detected automatically, or a `(SHType.X, value)` tuple that sets the type:
 | `int` | `INTEGER_T` (8 bytes) | `int` |
 | `float` | `FLOAT_T` (8 bytes) | `float` |
 | `str` | `ASCII_T` (UTF-8 encoded) | `str` |
-| `bytes` | `STRM_T` | `bytes` |
+| `bytes` | `OBJ_T` | `bytes` |
 | `(SHType.UTF8_T, str)` | `UTF8_T` | `str` |
 | `(SHType.JSON_T, str)` | `JSON_T` | `(SHType.JSON_T, str)` |
 | `(SHType.XML_T, str or bytes)` | `XML_T` | `(SHType.XML_T, bytes)` |
 
-`SHType` also defines `VECTOR_T`, `UTF16_T` and `STRUCT_T` for libshr
-compatibility; pyshr cannot decode items of these types.
+`SHType` follows libshr 0.19's names: `TUPLE_T` (a multi-part value), `OBJ_T`
+(a byte object) and `DICT_T` (key/value pairs). The older names `VECTOR_T` and
+`STRM_T` remain as aliases. `UTF16_T` and `STRUCT_T` were removed, because
+libshr no longer has them.
 
 ### Removing items
 
@@ -264,6 +276,100 @@ of these behaviors.
 
 Failures raise `pyshr.ShareException`, with the operation name and libshr's
 error text (for example `('add', 'depth limit reached')`).
+
+## `SharedMap` reference
+
+`SharedMap` holds key/value pairs in POSIX shared memory. Any number of
+processes and threads can use one map at once, and all operations are
+lock-free. Every value returned is a copy.
+
+```python
+from pyshr import SharedMap, ShareConflict
+
+m = SharedMap('settings')          # open 'settings', or create it
+m['mode'] = 'fast'                 # put
+m['limits'] = [10, 2.5, b'raw']    # a list is stored as a multi-part value
+print(m['mode'], m['limits'], len(m), 'mode' in m)
+
+item = m.get('mode')               # MapItem(value=['fast'], token=..., type=SHType.ASCII_T)
+try:
+    m.update('mode', 'safe', item.token)   # succeeds only if nobody changed it
+except ShareConflict as exc:
+    print('changed by someone else:', exc.current)
+
+m.close()                          # detach; the map stays for other processes
+```
+
+### Creating, opening and removing
+
+| Call | Description |
+|---|---|
+| `SharedMap(name, max_size=0)` | Open map `name` if it exists and `max_size` is 0; otherwise create it |
+| `SharedMap.is_valid(name)` | `True` if map `name` exists |
+| `close()` | Detach from the map; it remains for other processes |
+| `destroy()` | Remove the map from the system |
+
+`max_size` is a memory limit in bytes and must be a multiple of 4096. When a map
+with a limit is full, adding a value evicts the least recently written values to
+make room. Without a limit (0), the map grows as needed, and an add that cannot
+get memory raises `ShareException`. As with `SharedQueue`, using a map after
+`close()` or `destroy()` raises `ShareException`.
+
+### Keys and values
+
+Keys are `str` (stored as UTF-8) or `bytes`, `bytearray` or `memoryview`, and
+must not be empty. A `str` key and its UTF-8 bytes name the same entry.
+
+A value is stored in one of two ways:
+
+- `bytes`, `bytearray` or `memoryview`: stored as one byte object (`OBJ_T`).
+- Anything else that `SharedQueue.addv()` accepts as one part (`int`, `float`,
+  `str` or an `(SHType.X, value)` tuple): stored as one typed part, so it comes
+  back as the same Python type.
+
+The `*v` methods take a list or tuple of parts, converted as for
+`SharedQueue.addv()`. They also take an optional `repr`, the `SHType` the parts
+represent together (default `TUPLE_T`; `DICT_T` for key/value pairs).
+
+### Operations
+
+| Method | Description |
+|---|---|
+| `add(key, value)` / `addv(key, items, repr)` | Add only if `key` is absent. Returns the new token. Raises `ShareConflict` if `key` exists |
+| `put(key, value)` / `putv(key, items, repr)` | Add or replace. Returns a `MapItem` with the replaced value (`value` is `None` if `key` was new) and the new token |
+| `update(key, value, token)` / `updatev(key, items, token, repr)` | Replace only if the stored token is still `token`. Returns a `MapItem` with the replaced value and the new token |
+| `get(key, default=None)` | `MapItem` for `key`, or `default` if it is absent |
+| `get_attr(key)` | `MapAttr(type, length, fields, token)` without copying the data. `fields` lists `(SHType, length)` for each part. Returns `None` if `key` is absent |
+| `get_select(key, field=0, offset=0, length=None)` | Raw bytes of part `field`, starting at `offset`, at most `length` bytes (default: to the end of the part). Returns a `MapItem` whose `value` is `bytes` and whose `type` is the part's type, or `None` if `key` is absent |
+| `remove(key)` | Remove `key`. Returns a `MapItem` with its value, or `None` if it was absent |
+| `delete(key, token)` | Remove `key` only if the stored token is still `token`. Returns a `MapItem` with the removed value |
+| `count()` | Number of keys |
+
+`MapItem(value, token, type)`: `value` is the list of parts, as
+`SharedQueue.remove()` returns them. `token` identifies this version of the value.
+`type` is the value's `SHType`; for a multi-part value, this is the `repr` it was
+stored with.
+
+Tokens change whenever a value is written, and are never reused. To change a
+value safely when other processes may write it too, `get()` it, then
+`update()` or `delete()` with its token. If the value changed in between,
+`update()` and `delete()` raise `ShareConflict`. Its `current` attribute holds a
+`MapItem` with the value and token now stored, ready for a retry. `update()` and
+`delete()` raise `KeyError` if `key` is absent. `get_select()` raises
+`IndexError` for a part that does not exist.
+
+### `dict`-style access
+
+| Expression | Same as |
+|---|---|
+| `m[key]` | `get(key)`, returning the single part itself, or the list of parts for a multi-part value. Raises `KeyError` if `key` is absent |
+| `m[key] = value` | `put(key, value)` |
+| `del m[key]` | `remove(key)`, raising `KeyError` if `key` is absent |
+| `key in m` | `get_attr(key) is not None` |
+| `len(m)` | `count()` |
+
+A multi-part value with one part reads back from `m[key]` the same as a single
+value.
 
 ## Running the tests
 

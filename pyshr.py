@@ -11,6 +11,7 @@ import sys
 import threading
 import uuid
 import weakref
+from collections import namedtuple
 from multiprocessing import resource_tracker
 from multiprocessing.reduction import ForkingPickler
 from time import monotonic as _monotonic
@@ -22,13 +23,24 @@ from _pyshr import ffi, lib
 __all__ = [
     "__title__", "__summary__", "__uri__", "__version__", "__author__",
     "__email__", "__license__", "__libshr_version__", 'ShareException',
-    'SQMode', 'SQEvent', 'SharedQueue', 'Queue', 'SimpleQueue'
+    'ShareConflict', 'SHType', 'SQMode', 'SQEvent', 'SharedQueue', 'Queue',
+    'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr'
 ]
 
 
 
 class ShareException(Exception):
     pass
+
+
+class ShareConflict(ShareException):
+    ''' a conditional map operation found a different state
+
+        current - MapItem holding the value and state token in the map
+    '''
+    def __init__(self, op, current):
+        super().__init__(op, ShareError.text[SHStatus.SH_ERR_CONFLICT])
+        self.current = current
 
 
 class ShareError():
@@ -46,7 +58,8 @@ class ShareError():
         "required operation not supported",
         "system error",
         "update conflict",
-        "no match found for key"
+        "no match found for key",
+        "exceeds data bounds"
     ]
 
 
@@ -65,7 +78,8 @@ class SHStatus():
     SH_ERR_SYS = 11            # system error
     SH_ERR_CONFLICT = 12       # update conflict
     SH_ERR_NO_MATCH = 13       # no match found for key
-    SH_ERR_MAX = 14
+    SH_ERR_BOUNDS = 14         # exceeds data bounds
+    SH_ERR_MAX = 15
 
     @staticmethod
     def is_valid(status):
@@ -117,16 +131,19 @@ class SQEvent():
 
 
 class SHType():
-    VECTOR_T = 0            # vector of multiple types
-    STRM_T = 1              # unspecified byte stream
+    TUPLE_T = 0             # tuple of multiple types
+    OBJ_T = 1               # unspecified byte object
     INTEGER_T = 2           # integer data type determined by length
     FLOAT_T = 3             # floating point type determined by length
     ASCII_T = 4             # ascii string (char values 0-127)
     UTF8_T = 5              # utf-8 string
-    UTF16_T = 6             # utf-16 string
+    DICT_T = 6              # key/value pairs
     JSON_T = 7              # json string
     XML_T = 8               # xml string
-    STRUCT_T = 9            # binary struct
+
+    # names used before libshr 0.19
+    VECTOR_T = TUPLE_T
+    STRM_T = OBJ_T
 
     @staticmethod
     def is_valid(sqtype):
@@ -134,7 +151,7 @@ class SHType():
             return False
         if not isinstance(sqtype, int):
             return False
-        if sqtype >= SHType.VECTOR_T and sqtype <= SHType.STRUCT_T:
+        if sqtype >= SHType.TUPLE_T and sqtype <= SHType.XML_T:
             return True
         return False
 
@@ -145,6 +162,100 @@ def _timespec(seconds):
     ts.tv_sec = math.trunc(seconds)
     ts.tv_nsec = int(math.modf(seconds)[0] * 1000000000)
     return ts
+
+
+def _to_vector(items, vector, vcnt, buffers):
+    ''' fill vector with the parts of items, keeping their data in buffers '''
+    for i in range(vcnt):
+        d_type = type(items[i])
+        data = items[i]
+        if d_type == tuple:
+            d_type = items[i][0]
+            if not SHType.is_valid(d_type) or len(items[i]) != 2:
+                raise ShareException('_to_vector',
+                                     ShareError.text[lib.SH_ERR_ARG], items[i])
+            data = items[i][1]
+
+        if d_type == int or (d_type == SHType.INTEGER_T and isinstance(data, int)):
+            vector[i].type = lib.SH_INTEGER_T
+            vector[i].len = 8
+            buffers.append(ffi.new("long long *", data))
+            vector[i].base = buffers[i]
+        elif d_type == float or d_type == SHType.FLOAT_T:
+            vector[i].type = lib.SH_FLOAT_T
+            vector[i].len = 8
+            buffers.append(ffi.new("double *", data))
+            vector[i].base = buffers[i]
+        elif d_type == str or d_type == SHType.ASCII_T:
+            vector[i].type = lib.SH_ASCII_T
+            data = data.encode(encoding = 'utf-8')
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        elif d_type == SHType.XML_T:
+            if isinstance(data, str):
+                data = data.encode(encoding = 'utf-8')
+            vector[i].type = lib.SH_XML_T
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        elif d_type == str or d_type == SHType.UTF8_T:
+            vector[i].type = lib.SH_UTF8_T
+            data = data.encode()
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        elif d_type == SHType.JSON_T:
+            vector[i].type = lib.SH_JSON_T
+            data = data.encode()
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        elif d_type == bytes or d_type == SHType.OBJ_T:
+            vector[i].type = lib.SH_OBJ_T
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        elif '__len__' in dir(data):
+            vector[i].type = lib.SH_OBJ_T
+            vector[i].len = len(data)
+            buffers.append(ffi.new('char[]', data))
+            vector[i].base = buffers[i]
+        else:
+            raise ShareException('_to_vector', ShareError.text[lib.SH_ERR_ARG],
+                                 data)
+
+
+def _to_list(item):
+    ''' convert the parts of a returned item to a list of Python values '''
+    result = []
+    for i in range(item.vcount):
+        d_type = item.vector[i].type
+        d_base = item.vector[i].base
+        d_len = item.vector[i].len
+        if d_type == lib.SH_INTEGER_T:
+            if d_len == 4:
+                result.append(int(ffi.cast('int *', d_base)[0]))
+            else:
+                result.append(int(ffi.cast('long *', d_base)[0]))
+        elif d_type == lib.SH_FLOAT_T:
+            if d_len == 8:
+                result.append(float(ffi.cast('double *', d_base)[0]))
+            else:
+                raise ShareException('_to_list', 'incompatible float type')
+        elif d_type == lib.SH_ASCII_T:
+            result.append(bytes.decode(bytes(ffi.buffer(d_base, d_len))))
+        elif d_type == lib.SH_OBJ_T:
+            result.append(bytes(ffi.buffer(d_base, d_len)))
+        elif d_type == lib.SH_XML_T:
+            result.append((d_type, bytes(ffi.buffer(d_base, d_len))))
+        elif d_type == lib.SH_UTF8_T:
+            result.append(bytes.decode(bytes(ffi.buffer(d_base, d_len))))
+        elif d_type == lib.SH_JSON_T:
+            result.append((d_type, bytes.decode(bytes(ffi.buffer(d_base, d_len)))))
+        else:
+            raise ShareException('_to_list', 'incompatible data type')
+    return result
 
 
 class _RecvBuffer:
@@ -295,64 +406,7 @@ class SharedQueue:
             raise ShareException('add_timedwait', ShareError.text[status])
 
     def __to_vector(self, items, vector, vcnt, buffers):
-        for i in range(vcnt):
-            d_type = type(items[i])
-            data = items[i]
-            if d_type == tuple:
-                d_type = items[i][0]
-                if not SHType.is_valid(d_type) or len(items[i]) != 2:
-                    raise ShareException('__to_vector',
-                                         ShareError.text[lib.SH_ERR_ARG], items[i])
-                data = items[i][1]
-
-            if d_type == int or (d_type == SHType.INTEGER_T and isinstance(data, int)):
-                vector[i].type = lib.SH_INTEGER_T
-                vector[i].len = 8
-                buffers.append(ffi.new("long long *", data))
-                vector[i].base = buffers[i]
-            elif d_type == float or d_type == SHType.FLOAT_T:
-                vector[i].type = lib.SH_FLOAT_T
-                vector[i].len = 8
-                buffers.append(ffi.new("double *", data))
-                vector[i].base = buffers[i]
-            elif d_type == str or d_type == SHType.ASCII_T:
-                vector[i].type = lib.SH_ASCII_T
-                data = data.encode(encoding = 'utf-8')
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            elif d_type == SHType.XML_T:
-                if isinstance(data, str):
-                    data = data.encode(encoding = 'utf-8')
-                vector[i].type = lib.SH_XML_T
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            elif d_type == str or d_type == SHType.UTF8_T:
-                vector[i].type = lib.SH_UTF8_T
-                data = data.encode()
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            elif d_type == SHType.JSON_T:
-                vector[i].type = lib.SH_JSON_T
-                data = data.encode()
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            elif d_type == bytes or d_type == SHType.STRM_T:
-                vector[i].type = lib.SH_STRM_T
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            elif '__len__' in dir(data):
-                vector[i].type = lib.SH_STRM_T
-                vector[i].len = len(data)
-                buffers.append(ffi.new('char[]', data))
-                vector[i].base = buffers[i]
-            else:
-                raise ShareException('__to_vector', ShareError.text[lib.SH_ERR_ARG],
-                                     data)
+        _to_vector(items, vector, vcnt, buffers)
 
     def addv(self, items):
         ''' add list to queue
@@ -360,10 +414,10 @@ class SharedQueue:
         if not isinstance(items, (list, tuple)):
             raise ShareException('add', 'incompatible data type', items)
         vcnt = len(items)
-        vector = ffi.new('sq_vec_s[]', vcnt)
+        vector = ffi.new('sh_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv(self._handle(), vector, vcnt)
+        status = lib.shr_q_addv(self._handle(), vector, vcnt, lib.SH_TUPLE_T)
         if status:
             raise ShareException('add', ShareError.text[status])
 
@@ -373,10 +427,11 @@ class SharedQueue:
         if not isinstance(items, (list, tuple)):
             raise ShareException('add', 'incompatible data type', items)
         vcnt = len(items)
-        vector = ffi.new('sq_vec_s[]', vcnt)
+        vector = ffi.new('sh_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv_wait(self._handle(), vector, vcnt)
+        status = lib.shr_q_addv_wait(self._handle(), vector, vcnt,
+                                      lib.SH_TUPLE_T)
         if status:
             raise ShareException('add_wait', ShareError.text[status])
 
@@ -392,43 +447,16 @@ class SharedQueue:
         ts.tv_sec = int(split[1])
         ts.tv_nsec = int(split[0] * 1000000000)
         vcnt = len(items)
-        vector = ffi.new('sq_vec_s[]', vcnt)
+        vector = ffi.new('sh_vec_s[]', vcnt)
         buffers = []
         self.__to_vector(items, vector, vcnt, buffers)
-        status = lib.shr_q_addv_timedwait(self._handle(), vector, vcnt, ts)
+        status = lib.shr_q_addv_timedwait(self._handle(), vector, vcnt,
+                                           lib.SH_TUPLE_T, ts)
         if status:
             raise ShareException('add_timedwait', ShareError.text[status])
 
     def _to_list(self, item):
-        #import pdb; pdb.set_trace()
-        result = []
-        for i in range(item.vcount):
-            d_type = item.vector[i].type
-            d_base = item.vector[i].base
-            d_len = item.vector[i].len
-            if d_type == lib.SH_INTEGER_T:
-                if d_len == 4:
-                    result.append(int(ffi.cast('int *', d_base)[0]))
-                else:
-                    result.append(int(ffi.cast('long *', d_base)[0]))
-            elif d_type == lib.SH_FLOAT_T:
-                if d_len == 8:
-                    result.append(float(ffi.cast('double *', d_base)[0]))
-                else:
-                    raise ShareException('_to_list', 'incompatible float type')
-            elif d_type == lib.SH_ASCII_T:
-                result.append(bytes.decode(bytes(ffi.buffer(d_base, d_len))))
-            elif d_type == lib.SH_STRM_T:
-                result.append(bytes(ffi.buffer(d_base, d_len)))
-            elif d_type == lib.SH_XML_T:
-                result.append((d_type, bytes(ffi.buffer(d_base, d_len))))
-            elif d_type == lib.SH_UTF8_T:
-                result.append(bytes.decode(bytes(ffi.buffer(d_base, d_len))))
-            elif d_type == lib.SH_JSON_T:
-                result.append((d_type, bytes.decode(bytes(ffi.buffer(d_base, d_len)))))
-            else:
-                raise ShareException('_to_list', 'incompatible data type')
-        return result
+        return _to_list(item)
 
     def remove(self):
         ''' remove item from queue without blocking
@@ -643,6 +671,323 @@ class SharedQueue:
         status = lib.shr_q_target_delay(self._handle(), ts.tv_sec, ts.tv_nsec)
         if status:
             raise ShareException('target_delay', ShareError.text[status])
+
+MapItem = namedtuple('MapItem', ['value', 'token', 'type'])
+MapItem.__doc__ = ''' value held by a SharedMap key
+
+    value - list of the value's parts, as SharedQueue.remove() returns them;
+            None when there was no value (put() of a new key);
+            bytes for get_select()
+    token - state token, for update() and delete()
+    type  - SHType of the value (for a multi-part value, the repr it was
+            stored with)
+'''
+
+MapAttr = namedtuple('MapAttr', ['type', 'length', 'fields', 'token'])
+MapAttr.__doc__ = ''' shape of a SharedMap value, without its data
+
+    type   - SHType of the value
+    length - length of the value in bytes
+    fields - list of (SHType, length) for each part
+    token  - state token
+'''
+
+
+class SharedMap:
+    ''' key/value map in POSIX shared memory, using libshr's shared_map
+
+        Keys are str (stored as UTF-8) or bytes-like. A value is either
+        bytes-like, stored as one byte object, or anything else that
+        SharedQueue.addv() accepts as a single part (int, float, str or an
+        (SHType.X, data) tuple), stored as one typed part. The *v methods
+        take a list of parts. Values are always copied: a value returned by
+        the map never changes after it is returned.
+
+        Every value is stamped with a state token, which changes whenever the
+        value is replaced. update() and delete() succeed only if the token
+        still matches, which gives an optimistic compare-and-swap.
+
+        Several processes and threads may use one map at once; all operations
+        are lock-free.
+    '''
+
+    @staticmethod
+    def is_valid(name):
+        ''' checks that name is an existing map '''
+        if name is None or not isinstance(name, str):
+            raise ShareException('is_valid', ShareError.text[lib.SH_ERR_ARG])
+        return lib.shr_map_is_valid(name.encode(encoding = 'utf-8'))
+
+    def __init__(self, name, max_size=0):
+        ''' open map name if it exists and max_size is 0, otherwise create it
+            name - string name of map
+            max_size - memory limit in bytes, a multiple of 4096, at which
+                       the map evicts its least recently written values to
+                       make room; 0 means no limit
+        '''
+        if name is None or not isinstance(name, str):
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], name)
+        if not isinstance(max_size, int) or max_size < 0:
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], max_size)
+
+        self._local = threading.local()
+        name = name.encode(encoding = 'utf-8')
+        self.pm = ffi.new("shr_map_s *[1]")
+        if lib.shr_map_is_valid(name) and max_size == 0:
+            status = lib.shr_map_open(self.pm, name)
+            if status:
+                raise ShareException('open', ShareError.text[status])
+        else:
+            status = lib.shr_map_create(self.pm, name, max_size)
+            if status:
+                raise ShareException('create', ShareError.text[status])
+
+    @property
+    def _recv(self):
+        ''' receive buffer for the calling thread '''
+        rb = getattr(self._local, 'rb', None)
+        if rb is None:
+            rb = self._local.rb = _RecvBuffer()
+        return rb
+
+    def _handle(self):
+        ''' map pointer, raises if map was closed or destroyed '''
+        handle = self.pm[0]
+        if handle == ffi.NULL:
+            raise ShareException('map', 'map is closed')
+        return handle
+
+    def _release(self):
+        self.pm[0] = ffi.NULL
+        rb = getattr(self._local, 'rb', None)
+        if rb is not None:
+            rb.free()
+
+    def destroy(self):
+        ''' remove map from the system '''
+        if self.pm[0] == ffi.NULL:
+            raise ShareException('destroy', ShareError.text[lib.SH_ERR_ARG])
+        status = lib.shr_map_destroy(self.pm)
+        if status:
+            raise ShareException('destroy', ShareError.text[status])
+        self._release()
+
+    def close(self):
+        ''' close map instance, preserves map '''
+        if self.pm[0] == ffi.NULL:
+            raise ShareException('close', ShareError.text[lib.SH_ERR_ARG])
+        status = lib.shr_map_close(self.pm)
+        if status:
+            raise ShareException('close', ShareError.text[status])
+        self._release()
+
+    @staticmethod
+    def _key(op, key):
+        if isinstance(key, str):
+            key = key.encode(encoding = 'utf-8')
+        elif isinstance(key, (bytes, bytearray, memoryview)):
+            key = bytes(key)
+        else:
+            raise ShareException(op, 'incompatible key type', key)
+        if not key:
+            raise ShareException(op, ShareError.text[lib.SH_ERR_ARG], key)
+        return key
+
+    @staticmethod
+    def _item(item):
+        ''' MapItem from an sm_item_s '''
+        if item.vcount == 0:
+            return MapItem(None, int(item.token), None)
+        return MapItem(_to_list(item), int(item.token), int(item.type))
+
+    _STORE = {
+        'add': (lib.shr_map_add, lib.shr_map_addv),
+        'put': (lib.shr_map_put, lib.shr_map_putv),
+        'update': (lib.shr_map_update, lib.shr_map_updatev),
+    }
+
+    def _store(self, op, key, value, parts, repr, token=None):
+        ''' add, put or update; parts is True when value is a list of parts '''
+        k = self._key(op, key)
+        handle = self._handle()
+        rb = self._recv
+        extra = () if token is None else (token,)
+        single, multi = self._STORE[op]
+        if not parts and isinstance(value, (bytes, bytearray, memoryview)):
+            data = bytes(value)
+            item = single(handle, k, len(k), data, len(data), rb.buff, rb.size,
+                          *extra)
+        else:
+            if parts:
+                if not isinstance(value, (list, tuple)):
+                    raise ShareException(op, 'incompatible data type', value)
+                items = value
+            else:
+                items = [value]
+            vcnt = len(items)
+            vector = ffi.new('sh_vec_s[]', vcnt)
+            buffers = []
+            _to_vector(items, vector, vcnt, buffers)
+            item = multi(handle, k, len(k), vector, vcnt, repr, rb.buff,
+                         rb.size, *extra)
+        if item.status == lib.SH_ERR_CONFLICT:
+            raise ShareConflict(op, self._item(item))
+        if item.status == lib.SH_ERR_NO_MATCH:
+            raise KeyError(key)
+        if item.status:
+            raise ShareException(op, ShareError.text[item.status])
+        return item
+
+    def add(self, key, value):
+        ''' add key only if it is not in the map, returns the new token
+            raises ShareConflict, holding the current value, if it is
+        '''
+        return int(self._store('add', key, value, False, 0).token)
+
+    def addv(self, key, items, repr=SHType.TUPLE_T):
+        ''' add with a list of parts, see add() '''
+        return int(self._store('add', key, items, True, repr).token)
+
+    def put(self, key, value):
+        ''' add or replace the value of key
+            returns MapItem of the value replaced (value None if key was
+            new), with the token of the value just stored
+        '''
+        return self._item(self._store('put', key, value, False, 0))
+
+    def putv(self, key, items, repr=SHType.TUPLE_T):
+        ''' put with a list of parts, see put() '''
+        return self._item(self._store('put', key, items, True, repr))
+
+    def update(self, key, value, token):
+        ''' replace the value of key only if its token still matches
+            returns MapItem of the value replaced, with the new token
+            raises ShareConflict, holding the current value and token, if
+            the token does not match, and KeyError if key is not in the map
+        '''
+        return self._item(self._store('update', key, value, False, 0, token))
+
+    def updatev(self, key, items, token, repr=SHType.TUPLE_T):
+        ''' update with a list of parts, see update() '''
+        return self._item(self._store('update', key, items, True, repr, token))
+
+    def _lookup(self, op, item):
+        ''' None if the key was not found, raises on other errors '''
+        if item.status in (lib.SH_ERR_NO_MATCH, lib.SH_ERR_EMPTY):
+            return None
+        if item.status == lib.SH_ERR_BOUNDS:
+            raise IndexError('field out of range')
+        if item.status:
+            raise ShareException(op, ShareError.text[item.status])
+        return item
+
+    def get(self, key, default=None):
+        ''' MapItem holding the value of key, or default if it is absent '''
+        k = self._key('get', key)
+        rb = self._recv
+        item = self._lookup('get', lib.shr_map_get(
+            self._handle(), k, len(k), rb.buff, rb.size))
+        return default if item is None else self._item(item)
+
+    def get_attr(self, key):
+        ''' MapAttr describing the value of key, or None if it is absent '''
+        k = self._key('get_attr', key)
+        rb = self._recv
+        item = self._lookup('get_attr', lib.shr_map_get_attr(
+            self._handle(), k, len(k), rb.buff, rb.size))
+        if item is None:
+            return None
+        fields = [(int(item.vector[i].type), int(item.vector[i].len))
+                  for i in range(item.vcount)]
+        return MapAttr(int(item.type), int(item.vlength), fields,
+                       int(item.token))
+
+    def get_select(self, key, field=0, offset=0, length=None):
+        ''' raw bytes of part of one field of the value of key
+            field - index of the part
+            offset - first byte of the part to return
+            length - most bytes to return, None for the rest of the part
+            returns MapItem with value as bytes and the type of the field, or
+            None if key is absent; raises IndexError if there is no such field
+        '''
+        if not isinstance(field, int) or field < 0:
+            raise IndexError('field out of range')
+        if not isinstance(offset, int) or offset < 0:
+            raise ShareException('get_select', ShareError.text[lib.SH_ERR_ARG],
+                                 offset)
+        if length is None:
+            attr = self.get_attr(key)
+            if attr is None:
+                return None
+            if field >= len(attr.fields):
+                raise IndexError('field out of range')
+            length = max(attr.fields[field][1] - offset, 0)
+        elif not isinstance(length, int) or length < 0:
+            raise ShareException('get_select', ShareError.text[lib.SH_ERR_ARG],
+                                 length)
+        k = self._key('get_select', key)
+        rb = self._recv
+        item = self._lookup('get_select', lib.shr_map_get_select(
+            self._handle(), k, len(k), field, offset, length, rb.buff, rb.size))
+        if item is None:
+            return None
+        data = bytes(ffi.buffer(item.value, item.vlength)) if item.vlength else b''
+        return MapItem(data, int(item.token), int(item.type))
+
+    def remove(self, key):
+        ''' remove key, returns MapItem of its value or None if absent '''
+        k = self._key('remove', key)
+        rb = self._recv
+        item = self._lookup('remove', lib.shr_map_remove(
+            self._handle(), k, len(k), rb.buff, rb.size))
+        return None if item is None else self._item(item)
+
+    def delete(self, key, token):
+        ''' remove key only if its token still matches
+            returns MapItem of the value removed
+            raises ShareConflict, holding the current value and token, if
+            the token does not match, and KeyError if key is not in the map
+        '''
+        k = self._key('delete', key)
+        rb = self._recv
+        item = lib.shr_map_delete(self._handle(), k, len(k), rb.buff, rb.size,
+                                  token)
+        if item.status == lib.SH_ERR_CONFLICT:
+            raise ShareConflict('delete', self._item(item))
+        if self._lookup('delete', item) is None:
+            raise KeyError(key)
+        return self._item(item)
+
+    def count(self):
+        ''' number of keys in map '''
+        n = lib.shr_map_count(self._handle())
+        if n < 0:
+            raise ShareException('count', 'count failed')
+        return int(n)
+
+    # dict-style access: a single-part value is returned as the part itself
+
+    def __len__(self):
+        return self.count()
+
+    def __contains__(self, key):
+        return self.get_attr(key) is not None
+
+    def __getitem__(self, key):
+        item = self.get(key)
+        if item is None:
+            raise KeyError(key)
+        return item.value[0] if len(item.value) == 1 else item.value
+
+    def __setitem__(self, key, value):
+        self.put(key, value)
+
+    def __delitem__(self, key):
+        if self.remove(key) is None:
+            raise KeyError(key)
+
 
 # longest single blocking call into libshr, so that signals such as
 # KeyboardInterrupt are handled promptly while put/get are blocked
