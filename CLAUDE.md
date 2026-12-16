@@ -101,7 +101,8 @@ SharedQueue supports two paradigms:
 - Per-thread receive buffers and close/destroy handling work as for `SharedQueue` (`self.pm` is the `shr_map_s *[1]`)
 - Conveniences: `get_value`, `pop`, `setdefault` (atomic via add), `put_many` (dict-style bulk put; `update` is taken by libshr's token-checked update), `modify`/`incr`/`append`, and `with` (closes unless already closed). `SharedQueue` also has `with`
 - `modify` is the module-level `_modify()` compare-and-swap loop: `get`, `fn(value)`, then `_store('update', ..., token)`, retrying on `ShareConflict` or `KeyError`, or `_store('add', ...)` with `fn(default)` for an absent key. Encoding and decoding go through `_encode(value, item)` / `_decode(item)`, which `ObjectMap` replaces with pickling. A list result is stored as parts, keeping the replaced value's `repr`
-- No iteration: libshr has no way to list a map's keys
+- No iteration yet: libshr's `shr_map_scan` (cursor scan with prefix and `after_token` filters), change notification (`shr_map_changes`/`mark`/`wait`/`wake`), fail-when-full mode (`shr_map_create_mode`, `shr_map_when_full`) and `shr_q_head` are declared in `pyshr_build.py` but not wrapped in `pyshr.py`
+- `sm_item_s` must match libshr's header exactly (it gained `key`/`klength` for scan); a mismatch makes every map call fail with cffi's "wrong total size" error
 - `get_select(length=None)` calls `get_attr` first to find the field length (libshr allocates `length` bytes up front), so it is two lookups
 
 ### ObjectMap

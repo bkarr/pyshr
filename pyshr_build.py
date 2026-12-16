@@ -299,6 +299,13 @@ extern sh_status_e shr_q_last_empty(
 );
 
 
+extern sh_status_e shr_q_head(
+    shr_q_s *q,                 // pointer to queue struct -- not NULL
+    struct timespec *added,     // set to the time the item was added -- not NULL
+    long *id                    // set to the unique id of the item, or NULL
+);
+
+
 extern sh_status_e shr_q_discard(
     shr_q_s *q,                 // pointer to queue struct -- not NULL
     bool flag                   // true will cause items to be discarded
@@ -373,11 +380,24 @@ typedef struct  sm_item
     size_t buf_size;            // size of buffer
     int vcount;                 // vector count
     sh_vec_s *vector;           // array of vectors
+    void *key;                  // shr_map_scan: pointer to key, in the buffer
+    size_t klength;             // shr_map_scan: length of key
 } sm_item_s;
+
+#define SM_SCAN_KEYS_ONLY 1
+
+typedef enum
+{
+    SM_EVICT_WHEN_FULL = 0,
+    SM_FAIL_WHEN_FULL
+} sm_full_e;
 
 extern long shr_map_count(shr_map_s *map);
 extern sh_status_e shr_map_create(shr_map_s **map, char const * const name,
                                   size_t max_size);
+extern sh_status_e shr_map_create_mode(shr_map_s **map, char const * const name,
+                                       size_t max_size, sm_full_e when_full);
+extern sm_full_e shr_map_when_full(shr_map_s *map);
 extern sh_status_e shr_map_open(shr_map_s **map, char const * const name);
 extern sh_status_e shr_map_close(shr_map_s **map);
 extern sh_status_e shr_map_destroy(shr_map_s **map);
@@ -412,6 +432,14 @@ extern sm_item_s shr_map_remove(shr_map_s *map, uint8_t *key, size_t klength,
                                 void **buffer, size_t *buff_size);
 extern sm_item_s shr_map_delete(shr_map_s *map, uint8_t *key, size_t klength,
                                 void **buffer, size_t *buff_size, long token);
+extern sm_item_s shr_map_scan(shr_map_s *map, uint64_t *cursor,
+                              uint8_t *prefix, size_t plength, long after_token,
+                              int flags, void **buffer, size_t *buff_size);
+extern long shr_map_changes(shr_map_s *map);
+extern long shr_map_mark(shr_map_s *map);
+extern sh_status_e shr_map_wait(shr_map_s *map, long seen,
+                                struct timespec *timeout);
+extern sh_status_e shr_map_wake(shr_map_s *map);
 """)
 
 if __name__ == "__main__":
