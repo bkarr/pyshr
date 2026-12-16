@@ -528,6 +528,56 @@ class ObjectMapTest(unittest.TestCase):
         om2.close()
         self.assertTrue(shm_exists(om.name))
 
+    def test_iteration(self):
+        expected = {'list': [1, 2], 'dict': {'a': (1, 2)}, 'none': None,
+                    'set': {3}, b'\xff': 'raw key', 'user:1': 1, 'user:2': 2}
+        with ObjectMap() as om:
+            self.assertEqual(list(om), [])
+            om.update(expected)
+            self.assertEqual(sorted(om.keys(), key=repr),
+                             sorted(expected, key=repr))
+            self.assertEqual(sorted(om, key=repr), sorted(expected, key=repr))
+            self.assertEqual(dict(om.items()), expected)
+            self.assertEqual(dict(om), expected)
+            self.assertIn({'a': (1, 2)}, list(om.values()))
+            self.assertEqual(set(om.keys('user:')), {'user:1', 'user:2'})
+            self.assertEqual(dict(om.items(b'user:')), {'user:1': 1, 'user:2': 2})
+            om.destroy()
+
+    def test_iteration_while_map_grows(self):
+        with ObjectMap() as om:
+            for i in range(300):
+                om['k%d' % i] = [i]
+            seen = []
+            for n, key in enumerate(om):
+                seen.append(key)
+                om['extra%d' % n] = n
+            self.assertEqual(len(seen), len(set(seen)))
+            self.assertTrue({'k%d' % i for i in range(300)} <= set(seen))
+            om.destroy()
+
+    def test_iteration_after_close(self):
+        om = ObjectMap()
+        om['a'] = 1
+        om['b'] = 2
+        it = om.keys()
+        next(it)
+        om.close()
+        with self.assertRaises(ValueError):
+            next(it)
+        with self.assertRaises(ValueError):
+            list(om.items())
+        del om, it
+        gc.collect()
+
+    def test_iteration_of_foreign_value(self):
+        with ObjectMap() as om:
+            SharedMap(om.name)['raw'] = 5
+            self.assertEqual(list(om.keys()), ['raw'])
+            with self.assertRaises(ShareException):
+                list(om.items())
+            om.destroy()
+
     def _shared_with_children(self, method):
         ctx = mp.get_context(method)
         om = ObjectMap()

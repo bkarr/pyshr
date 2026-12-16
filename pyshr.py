@@ -1062,6 +1062,14 @@ class SharedMap:
         except UnicodeDecodeError:
             return key
 
+    def _unique(self, prefix, keys_only):
+        ''' scan() without repeated keys, with keys as keys() returns them '''
+        seen = set()
+        for key, item in self.scan(prefix, keys_only=keys_only):
+            if key not in seen:
+                seen.add(key)
+                yield self._key_out(key), item
+
     def keys(self, prefix=None):
         ''' iterator of the keys of the map (beginning with prefix, if given)
 
@@ -1070,21 +1078,15 @@ class SharedMap:
             in no useful order. Keys added or removed while iterating may or
             may not be returned; see scan().
         '''
-        seen = set()
-        for key, _ in self.scan(prefix, keys_only=True):
-            if key not in seen:
-                seen.add(key)
-                yield self._key_out(key)
+        for key, _ in self._unique(prefix, True):
+            yield key
 
     def items(self, prefix=None):
         ''' iterator of (key, value) pairs, with keys as keys() returns them
             and values as m[key] returns them
         '''
-        seen = set()
-        for key, item in self.scan(prefix):
-            if key not in seen:
-                seen.add(key)
-                yield self._key_out(key), self._decode(item)
+        for key, item in self._unique(prefix, False):
+            yield key, self._decode(item)
 
     def values(self, prefix=None):
         ''' iterator of the values of the map, as m[key] returns them '''
@@ -1217,7 +1219,9 @@ class ObjectMap:
         ObjectMap(max_size, name=name) opens or creates a named map instead,
         which outlives every process until destroy() is called.
 
-        There is no iteration: libshr cannot list the keys of a map.
+        keys(), items(), values() and iteration work as for SharedMap: other
+        writers carry on while iterating, each key is returned once, and keys
+        come back as str if they are valid UTF-8, otherwise as bytes.
     '''
 
     def __init__(self, max_size=0, *, name=None):
@@ -1308,6 +1312,33 @@ class ObjectMap:
 
     def __len__(self):
         return len(self._map())
+
+    def _unique(self, prefix, keys_only):
+        # checks for close before each entry, since the owner's close()
+        # leaves the underlying map open
+        for key, item in self._map()._unique(prefix, keys_only):
+            self._map()
+            yield key, item
+
+    def keys(self, prefix=None):
+        ''' iterator of the keys (beginning with prefix, if given), each once,
+            as SharedMap.keys() returns them
+        '''
+        for key, _ in self._unique(prefix, True):
+            yield key
+
+    def items(self, prefix=None):
+        ''' iterator of (key, value) pairs, keys as keys() returns them '''
+        for key, item in self._unique(prefix, False):
+            yield key, self._decode(item)
+
+    def values(self, prefix=None):
+        ''' iterator of the values '''
+        for _, value in self.items(prefix):
+            yield value
+
+    def __iter__(self):
+        return self.keys()
 
     def get(self, key, default=None):
         ''' value of key, or default if absent '''
