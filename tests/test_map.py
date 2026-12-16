@@ -213,6 +213,129 @@ class SharedMapTest(unittest.TestCase):
         self.assertEqual(len(self.m), 400)
         self.assertEqual(self.m['k399'], 399)
 
+    def test_iterate_empty_map(self):
+        self.assertEqual(list(self.m.keys()), [])
+        self.assertEqual(list(self.m.items()), [])
+        self.assertEqual(list(self.m), [])
+        self.assertEqual(list(self.m.scan()), [])
+
+    def test_keys_items_values(self):
+        expected = {'b': b'raw', 'i': 42, 'f': 2.5, 's': 'text',
+                    'multi': [1, 'two', 3.0]}
+        for key, value in expected.items():
+            if isinstance(value, list):
+                self.m.putv(key, value)
+            else:
+                self.m[key] = value
+        self.assertEqual(sorted(self.m.keys()), sorted(expected))
+        self.assertEqual(sorted(self.m), sorted(expected))
+        self.assertEqual(dict(self.m.items()), expected)
+        self.assertEqual(dict(self.m), expected)
+        self.assertEqual(len(list(self.m.values())), len(expected))
+        self.assertIn([1, 'two', 3.0], list(self.m.values()))
+
+    def test_key_types(self):
+        self.m[b'\xff\xfe'] = 1
+        self.m[b'ascii'] = 2
+        self.m['caf\u00e9'] = 3
+        keys = list(self.m.keys())
+        self.assertEqual(sorted(keys, key=repr),
+                         sorted([b'\xff\xfe', 'ascii', 'caf\u00e9'], key=repr))
+        for key in keys:
+            self.assertIn(key, self.m)
+        scanned = dict(self.m.scan())
+        self.assertEqual(set(scanned),
+                         {b'\xff\xfe', b'ascii', 'caf\u00e9'.encode()})
+
+    def test_prefix(self):
+        for i in range(20):
+            self.m['user:%d' % i] = i
+            self.m['group:%d' % i] = i
+        users = set(self.m.keys('user:'))
+        self.assertEqual(users, {'user:%d' % i for i in range(20)})
+        self.assertEqual(set(self.m.keys(b'group:1')),
+                         {'group:1'} | {'group:1%d' % i for i in range(10)})
+        self.assertEqual(dict(self.m.items(prefix='user:1')),
+                         {'user:1': 1, **{'user:1%d' % i: 10 + i
+                                          for i in range(10)}})
+        self.assertEqual(list(self.m.keys('nobody')), [])
+        with self.assertRaises(ShareException):
+            list(self.m.keys(5))
+
+    def test_scan_keys_only_and_tokens(self):
+        self.m['a'] = 1
+        self.m.putv('b', [1, 2], SHType.TUPLE_T)
+        for key, item in self.m.scan(keys_only=True):
+            current = self.m.get(key)
+            self.assertIsNone(item.value)
+            self.assertEqual(item.token, current.token)
+            self.assertEqual(item.type, current.type)
+        for key, item in self.m.scan():
+            self.assertEqual(item, self.m.get(key))
+
+    def test_scan_after_token(self):
+        mark = self.m.put('old', 0).token
+        self.m['new1'] = 1
+        self.m['new2'] = 2
+        self.assertEqual({k for k, _ in self.m.scan(after_token=mark)},
+                         {b'new1', b'new2'})
+        self.m['old'] = 5
+        self.assertEqual({k for k, _ in self.m.scan(after_token=mark)},
+                         {b'old', b'new1', b'new2'})
+        with self.assertRaises(ShareException):
+            list(self.m.scan(after_token=-1))
+
+    def test_keys_while_map_grows(self):
+        for i in range(500):
+            self.m['k%d' % i] = i
+        seen = []
+        for n, key in enumerate(self.m.keys()):
+            seen.append(key)
+            self.m['extra%d' % n] = n
+        self.assertEqual(len(seen), len(set(seen)))
+        self.assertTrue({'k%d' % i for i in range(500)} <= set(seen))
+
+    def test_scan_while_threads_write(self):
+        for i in range(500):
+            self.m['fixed%d' % i] = i
+        stop = threading.Event()
+        errors = []
+
+        def churn(n):
+            try:
+                i = 0
+                while not stop.is_set():
+                    key = 'churn%d_%d' % (n, i % 200)
+                    self.m[key] = i
+                    if i % 3 == 0:
+                        self.m.remove(key)
+                    i += 1
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=churn, args=(n,)) for n in range(4)]
+        for t in threads:
+            t.start()
+        try:
+            for _ in range(5):
+                found = dict(self.m.items('fixed'))
+                self.assertEqual(found, {'fixed%d' % i: i for i in range(500)})
+        finally:
+            stop.set()
+            for t in threads:
+                t.join()
+        self.assertEqual(errors, [])
+
+    def test_iterate_closed_map(self):
+        self.m['a'] = 1
+        it = self.m.keys()
+        self.assertEqual(next(it), 'a')
+        self.m.close()
+        with self.assertRaises(ShareException):
+            next(it)
+        with self.assertRaises(ShareException):
+            list(self.m)
+
 
 def _child_incr(name, count):
     with SharedMap(name) as m:

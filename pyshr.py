@@ -1011,6 +1011,86 @@ class SharedMap:
             raise ShareException('count', 'count failed')
         return int(n)
 
+    def scan(self, prefix=None, after_token=0, keys_only=False):
+        ''' iterator of (key, MapItem) for the entries of the map
+
+            prefix - only keys beginning with this (str or bytes-like)
+            after_token - only entries whose token is greater than this
+            keys_only - do not copy values: each MapItem has value None, with
+                        the token and type of the value
+
+            Keys are returned as bytes, in no useful order. The map is not
+            held between entries, so other writers carry on: a key present
+            for the whole scan is returned at least once, with a value it had
+            during the scan; a key added or removed during the scan may or
+            may not be; and a key may be returned more than once if the map
+            grows during the scan.
+        '''
+        if prefix is None:
+            prefix = b''
+        elif isinstance(prefix, str):
+            prefix = prefix.encode(encoding = 'utf-8')
+        elif isinstance(prefix, (bytes, bytearray, memoryview)):
+            prefix = bytes(prefix)
+        else:
+            raise ShareException('scan', 'incompatible prefix type', prefix)
+        if not isinstance(after_token, int) or after_token < 0:
+            raise ShareException('scan', ShareError.text[lib.SH_ERR_ARG],
+                                 after_token)
+        p = prefix if prefix else ffi.NULL
+        flags = lib.SM_SCAN_KEYS_ONLY if keys_only else 0
+        cursor = ffi.new('uint64_t *')
+        while True:
+            rb = self._recv
+            item = lib.shr_map_scan(self._handle(), cursor, p, len(prefix),
+                                    after_token, flags, rb.buff, rb.size)
+            if item.status == lib.SH_ERR_EMPTY:
+                return
+            if item.status:
+                raise ShareException('scan', ShareError.text[item.status])
+            key = bytes(ffi.buffer(item.key, item.klength))
+            if keys_only:
+                yield key, MapItem(None, int(item.token), int(item.type))
+            else:
+                yield key, self._item(item)
+
+    @staticmethod
+    def _key_out(key):
+        ''' a scanned key as str if it is valid UTF-8, otherwise bytes '''
+        try:
+            return key.decode('utf-8')
+        except UnicodeDecodeError:
+            return key
+
+    def keys(self, prefix=None):
+        ''' iterator of the keys of the map (beginning with prefix, if given)
+
+            A key is returned as str if it is valid UTF-8, otherwise as bytes;
+            either form looks up the same entry. Each key is returned once,
+            in no useful order. Keys added or removed while iterating may or
+            may not be returned; see scan().
+        '''
+        seen = set()
+        for key, _ in self.scan(prefix, keys_only=True):
+            if key not in seen:
+                seen.add(key)
+                yield self._key_out(key)
+
+    def items(self, prefix=None):
+        ''' iterator of (key, value) pairs, with keys as keys() returns them
+            and values as m[key] returns them
+        '''
+        seen = set()
+        for key, item in self.scan(prefix):
+            if key not in seen:
+                seen.add(key)
+                yield self._key_out(key), self._decode(item)
+
+    def values(self, prefix=None):
+        ''' iterator of the values of the map, as m[key] returns them '''
+        for _, value in self.items(prefix):
+            yield value
+
     # conveniences built on the operations above
 
     def __enter__(self):
@@ -1098,6 +1178,9 @@ class SharedMap:
 
     def __len__(self):
         return self.count()
+
+    def __iter__(self):
+        return self.keys()
 
     def __contains__(self, key):
         return self.get_attr(key) is not None
