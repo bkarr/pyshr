@@ -4,11 +4,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-pyshr is a Python package that provides bindings to the libshr C library using CFFI (C Foreign Function Interface). It exposes shared memory queue functionality from libshr to Python, enabling inter-process communication through SharedQueue objects.
+pyshr is a Python package that provides bindings to the libshr C library using CFFI (C Foreign Function Interface). It exposes libshr's shared memory queue (`SharedQueue`) and shared memory key/value map (`SharedMap`) to Python, enabling inter-process communication.
+
+## Branches
+
+- **master**: targets libshr 0.19.0 (released v0.5.0). libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **future**: merged into master for v0.5.0
 
 ## Dependencies
 
-- **libshr**: Version 0.17.3 or later (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.19.0 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 - **libatomic**: Required for 128-bit atomic operations on x86_64
@@ -20,12 +25,18 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 python setup.py install
 ```
 
+To build against a libshr that is not installed system-wide (for example a local build of libshr), set `PYSHR_LIBSHR_INCLUDE` and `PYSHR_LIBSHR_LIBDIR` to its `include/` and `lib/` directories. `pyshr_build.py` adds them to the include and library paths, and records the lib directory as the extension's runtime library path:
+
+```bash
+PYSHR_LIBSHR_INCLUDE=~/libshr/include PYSHR_LIBSHR_LIBDIR=~/libshr/lib python setup.py build
+```
+
 The build process:
 1. `setup.py` reads metadata from `__about__.py`
 2. Uses `pyshr_build.py:ffi` via the `cffi_modules` parameter
 3. `pyshr_build.py` compiles the CFFI bindings by:
    - Defining C function signatures and types via `ffi.cdef()`
-   - Setting source to include `<shared_q.h>` and link against `libshr`, `rt`, and `atomic` libraries
+   - Setting source to include `<shared.h>`, `<shared_q.h>` and `<shared_map.h>` and link against `libshr`, `rt`, and `atomic` libraries
    - When run directly, calling `ffi.compile()` generates the `_pyshr` extension module
    - The `atomic` library is required for 128-bit compare-and-swap operations used by libshr
 
@@ -48,6 +59,9 @@ The build process:
   - `SHType`: Data type identifiers for typed vectors
   - `ShareException`: Exception class for queue errors
   - `Queue` / `SimpleQueue`: drop-in replacements for `multiprocessing.Queue` / `multiprocessing.SimpleQueue`, built on `SharedQueue`
+  - `ObjectMap`: `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership/cleanup model
+  - `SharedMap`: wrapper for libshr's `shared_map`, returning `MapItem(value, token, type)` / `MapAttr(type, length, fields, token)`; `ShareConflict` (a `ShareException`) carries the current `MapItem` when a token-checked operation fails
+- Module-level `_to_vector()` / `_to_list()` convert between Python values and `sh_vec_s` parts; `SharedQueue` and `SharedMap` share them
 
 **__about__.py**: Package metadata
 - Contains version info, both for pyshr (`__version__`) and required libshr (`__libshr_version__`)
@@ -78,11 +92,31 @@ SharedQueue supports two paradigms:
 4. **Close**: `close()` - detaches from queue, preserves it for other processes
 5. **Destroy**: `destroy()` - removes queue from system
 
+### SharedMap
+
+- `SharedMap(name, max_size=0)` opens `name` if it exists and `max_size` is 0, otherwise creates it (same rule as `SharedQueue`). `max_size` must be 0 or a multiple of 4096; a limited map evicts least recently written values
+- Bytes-like values go through `shr_map_add/put/update`; any other single value goes through the `*v` form as one typed part, so it round-trips as its Python type. The `*v` methods take a list of parts and a `repr` (default `SH_TUPLE_T`)
+- libshr returns the replaced or removed value from put/update/remove/delete and the conflicting value on `SH_ERR_CONFLICT`; the wrapper returns these as `MapItem`. `put` of a new key returns `MapItem(None, token, None)`
+- Status mapping: `SH_ERR_NO_MATCH`/`SH_ERR_EMPTY` -> `None` from get/get_attr/get_select/remove and `KeyError` from update/delete; `SH_ERR_CONFLICT` -> `ShareConflict`; `SH_ERR_BOUNDS` -> `IndexError`
+- Per-thread receive buffers and close/destroy handling work as for `SharedQueue` (`self.pm` is the `shr_map_s *[1]`)
+- Conveniences: `get_value`, `pop`, `setdefault` (atomic via add), `put_many` (dict-style bulk put; `update` is taken by libshr's token-checked update), `modify`/`incr`/`append`, and `with` (closes unless already closed). `SharedQueue` also has `with`
+- `modify` is the module-level `_modify()` compare-and-swap loop: `get`, `fn(value)`, then `_store('update', ..., token)`, retrying on `ShareConflict` or `KeyError`, or `_store('add', ...)` with `fn(default)` for an absent key. Encoding and decoding go through `_encode(value, item)` / `_decode(item)`, which `ObjectMap` replaces with pickling. A list result is stored as parts, keeping the replaced value's `repr`
+- Iteration: `scan(prefix=None, after_token=0, keys_only=False)` wraps `shr_map_scan` and yields `(key bytes, MapItem)`, with `MapItem.value` None when `keys_only` (libshr leaves `vector` NULL then, so it must not go through `_item()`). It may repeat keys if the index grows. `keys()`/`items()`/`values()`/`__iter__` take an optional prefix, drop repeats with a set of seen keys, return keys as str when valid UTF-8 (else bytes) and values as `m[key]` does; they are iterators, not views. The shared repeat-dropping loop is `SharedMap._unique()`
+- libshr's change notification (`shr_map_changes`/`mark`/`wait`/`wake`), fail-when-full mode (`shr_map_create_mode`, `shr_map_when_full`) and `shr_q_head` are declared in `pyshr_build.py` but not wrapped in `pyshr.py`
+- `sm_item_s` must match libshr's header exactly (it gained `key`/`klength` for scan); a mismatch makes every map call fail with cffi's "wrong total size" error
+- `get_select(length=None)` calls `get_attr` first to find the field length (libshr allocates `length` bytes up front), so it is two lookups
+
+### ObjectMap
+
+- `ObjectMap(max_size=0, *, name=None)`: values pickled with `ForkingPickler` and stored as one OBJ part via `SharedMap.put/add/update`; values not stored this way raise `ShareException` on read
+- `name=None` creates `pyshr_map_<pid>_<uuid>` owned like `Queue` (`weakref.finalize` destroys in the owner only; registered with `resource_tracker` as `shared_memory`; pickles as `(name, max_size)` and reopens in `__setstate__`). A given `name` opens or creates a persistent, unowned map
+- Dict methods (`get`, `pop`, `setdefault`, `update`) follow `dict`; `modify`/`incr`/`append` use `_modify()` with pickling encode/decode. `close()` matches `Queue.close()`; `destroy()` removes the map now and detaches the finalizer; use after close/destroy raises `ValueError`. `keys()`/`items()`/`values()`/`__iter__` go through `SharedMap._unique()` and unpickle values; they check for close before each entry, since the owner's `close()` leaves the underlying map open
+
 ### multiprocessing-compatible Queue
 
 `Queue(maxsize=0, *, ctx=None)` and `SimpleQueue()` mirror `multiprocessing.Queue` / `SimpleQueue`:
 
-- Objects are pickled with `ForkingPickler` and stored as a single STRM item; `put()` writes directly to shared memory (no feeder thread), so `join_thread()` / `cancel_join_thread()` are no-ops
+- Objects are pickled with `ForkingPickler` and stored as a single OBJ (byte object) item; `put()` writes directly to shared memory (no feeder thread), so `join_thread()` / `cancel_join_thread()` are no-ops
 - Status mapping: `SH_ERR_LIMIT` -> `queue.Full`, `SH_ERR_EMPTY` -> `queue.Empty`; use after `close()` raises `ValueError`
 - Blocking calls wait in `_POLL_INTERVAL` (0.1 s) slices of the `*_timedwait` functions so signals such as Ctrl-C are handled promptly (libshr timeouts are relative)
 - Each queue gets a unique name `pyshr_<pid>_<uuid>`; the creating process is the owner
@@ -94,12 +128,12 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.4.0)
-- `__libshr_version__`: minimum required libshr version (current: 0.17.3)
+- `__version__`: pyshr package version (current: 0.5.0)
+- `__libshr_version__`: minimum required libshr version (current: 0.19.0)
 
 ## Platform Compatibility
 
-The `sq_vec_s` struct has platform-specific layout:
+The `sh_vec_s` struct (`sq_vec_s` before libshr 0.19) has platform-specific layout:
 - **x86_64**: Includes `uint32_t _zeroes_` padding field before the `type` field
 - **Other platforms**: No padding field
 
@@ -113,11 +147,21 @@ Tests use `unittest` (pytest is not required) and need the built `_pyshr` extens
 PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s tests
 ```
 
-`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). Tests should leave nothing behind in `/dev/shm`.
+`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). `tests/test_map.py` covers `SharedMap` (typed and multi-part values, tokens and conflicts, select/attr, scan and iteration, eviction, threads, processes, conveniences and exact `incr` under thread and process contention), `ObjectMap` (dict methods, iteration, ownership, named maps, fork/spawn, owner-crash cleanup) and the renamed `SHType` values. Tests should leave nothing behind in `/dev/shm`. The two owner-crash tests (queue and `ObjectMap`) each print a resource_tracker "leaked shared_memory" warning; that is expected.
 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.5.0
+
+Requires libshr 0.19.0.
+
+1. **`SharedMap`** - Wrapper for libshr's `shared_map`: add/put/update/get/get_attr/get_select/remove/delete with state tokens and `ShareConflict`, `dict`-style access, `modify`/`incr`/`append`, and iteration (`keys`/`items`/`values`/`scan`)
+2. **`ObjectMap`** - `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership and cleanup, and iteration
+3. **libshr 0.19 types** - `sh_vec_s`, `repr` argument to `addv*` (default `SHType.TUPLE_T`), `SHType` renames (`VECTOR_T`/`STRM_T` to `TUPLE_T`/`OBJ_T`, `UTF16_T` replaced by `DICT_T`, `STRUCT_T` dropped), `SH_ERR_BOUNDS`
+4. **`with`** - `SharedQueue` and `SharedMap` are context managers
+5. **Build** - `PYSHR_LIBSHR_INCLUDE` / `PYSHR_LIBSHR_LIBDIR` point the build at a libshr that is not installed system-wide
 
 ## Changes in v0.4.0
 
