@@ -5,7 +5,7 @@ works with no compiler and no separate libshr install.
 
 **Status:** the analysis and decision are done. The wheel build is a plan and has not been built yet.
 The code and config in this document are a starting point that still needs testing. The static link in Step 2
-has been tried locally against libshr v0.19.0 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
+has been tried locally against libshr v0.20.0 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
 
 ---
 
@@ -91,15 +91,15 @@ What the user ends up with:
 
 ### 2.1 Prerequisites checked
 
-Checked on x86_64 against libshr v0.19.0, built with `make` from the tag:
+Checked on x86_64 against libshr v0.20.0, built with `make` from the tag:
 
-- `lib/libshr.a` contains `shared_q.o`, `shared_map.o`, `shared.o` and `shared_int.o`. Outside the debug sections
+- `lib/libshr.a` contains `shared_q.o`, `shared_map.o`, `shared_skiplist.o`, `shared.o` and `shared_int.o`. Outside the debug sections
   they have no absolute 32-bit relocations: they're **built with `-fPIC`**, so they can be linked into a Python
   extension. `src/Makefile` uses `-fPIC` in `CFLAGS`, so libshr built from source in CI will be too.
 - A static `libatomic.a` exists in the local GCC (`/usr/lib/gcc/x86_64-linux-gnu/13/libatomic.a`). Whether the
   manylinux image's GCC toolset has one is **not yet checked** (see section 5).
 - The static link in Step 2 works: `_pyshr.so` built that way has `libc.so.6` as its only `NEEDED` entry (no
-  libshr, no libatomic), exports no `shr_*` symbols, and passes the full test suite, queue and map, with no
+  libshr, no libatomic), exports no `shr_*` symbols, and passes the full test suite, queue, map and skiplist, with no
   libshr on the library path.
 
 ---
@@ -147,6 +147,7 @@ SOURCE = """
     #include <shared.h>
     #include <shared_q.h>
     #include <shared_map.h>
+    #include <shared_skiplist.h>
     #include <time.h>
     #include <stdlib.h>
 """
@@ -194,8 +195,8 @@ change the bundled library:
 ```bash
 #!/bin/bash
 set -euo pipefail
-LIBSHR_TAG="v0.19.0"
-LIBSHR_COMMIT="be1eca74a3b8858b4d8346a75c95ba97e7ab6bc7"   # commit that v0.19.0 points to
+LIBSHR_TAG="v0.20.0"
+LIBSHR_COMMIT="5ff49318c10a0f7fe7bd83a996811a7cf3b47ccb"   # commit that v0.20.0 points to
 git clone --branch "$LIBSHR_TAG" --depth 1 https://github.com/bkarr/libshr.git /tmp/libshr
 cd /tmp/libshr
 test "$(git rev-parse HEAD)" = "$LIBSHR_COMMIT"
@@ -204,7 +205,7 @@ make -C src all64     # compiles with -fPIC -O3 and arch flags (-mcx16 on x86_64
 make -C lib all64     # produces lib/libshr.a (and libshr.so, unused)
 ```
 
-Only `src` and `lib` are built. The harnesses and the `sharedq` and `sharedmap` tools aren't needed. Don't use `make install`,
+Only `src` and `lib` are built. The harnesses and the `sharedq`, `sharedmap` and `sharedsl` tools aren't needed. Don't use `make install`,
 which copies into `/usr/lib`. Within the manylinux image, `/usr/lib` isn't always on the 64-bit linker search
 path, and the environment variables above make installing unnecessary.
 
@@ -302,7 +303,7 @@ approval.
 ```bash
 docker run --rm -it python:3.12-slim bash -c \
   "pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ pyshr && \
-   python -c 'import pyshr; q = pyshr.Queue(); q.put(1); print(q.get()); m = pyshr.ObjectMap(); m[\"k\"] = 2; print(dict(m))'"
+   python -c 'import pyshr; q = pyshr.Queue(); q.put(1); print(q.get()); m = pyshr.ObjectMap(); m[\"k\"] = 2; print(dict(m)); s = pyshr.SharedSkiplist(\"sl\"); s[\"a\"] = b\"1\"; print(dict(s)); s.destroy()'"
 ```
 
 `--extra-index-url` is needed because cffi comes from the real PyPI. `python:3.12-slim` has no compiler and no
@@ -324,7 +325,7 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
 
 ### Step 7: Update the docs
 
-- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.19.0 is bundled, and keep the
+- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.20.0 is bundled, and keep the
   build-from-source instructions for other platforms.
 - CLAUDE.md "Building and Installation": add the static-link environment variables and the cibuildwheel command.
 - Mark `IMPROVEMENT_PLAN.md` §4.2 "Add automatic PyPI publishing on tag" done once Step 5 works.
@@ -350,16 +351,16 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
   `libshr.so` and Python uses the bundled copy, their versions must be compatible. libshr stamps each object with
   a layout version and refuses to open one with a different version (`is_valid` is false and open fails), so a
   mismatch fails cleanly rather than corrupting data. The queue layout version is 3 in every release from
-  v0.17.4 to v0.19.0. Maps first appear in v0.19.0, at layout version 4; maps created by earlier builds of
-  libshr's `future` branch have older versions and won't open. **Still open:** whether queues are interchangeable
-  in practice between 0.18.x and 0.19.0 programs, which the matching version number suggests but which hasn't
+  v0.17.4 to v0.20.0. Maps first appear in v0.19.0, at layout version 4, unchanged in v0.20.0, so maps made with
+  either release open with the other; maps created by earlier builds of libshr's `future` branch have older
+  versions and won't open. Skiplists first appear in v0.20.0, at layout version 1. **Still open:** whether queues are interchangeable
+  in practice between 0.18.x and 0.20.0 programs, which the matching version number suggests but which hasn't
   been tested. Document the answer in the README next to the bundled version.
-- **Bundled libshr version: v0.19.0 (decided).** pyshr 0.5.0 needs it: `SharedMap`/`ObjectMap` use
-  `shared_map.h`, and the bindings use 0.19's shared types (`sh_vec_s`, the `repr` argument, the renamed
-  `sh_type_e` values, `sm_item_s` with `key`/`klength`), so pyshr no longer builds against 0.18.x.
-  `__libshr_version__ = 0.19.0` is the minimum for source builds. Wheels bundle v0.19.0 (tag commit
-  `be1eca74a3b8858b4d8346a75c95ba97e7ab6bc7`). This replaces the earlier decision to bundle v0.18.3, made when
-  pyshr was queue only.
+- **Bundled libshr version: v0.20.0 (decided).** pyshr 0.6.0 needs it: `SharedSkiplist` uses
+  `shared_skiplist.h`, and read-only maps use `shr_map_open_mode`, so pyshr no longer builds against 0.19.0.
+  `__libshr_version__ = 0.20.0` is the minimum for source builds. Wheels bundle v0.20.0 (tag commit
+  `5ff49318c10a0f7fe7bd83a996811a7cf3b47ccb`). This follows the earlier decisions to bundle v0.18.3 (pyshr
+  queue only) and v0.19.0 (pyshr 0.5.0, which added maps).
 - **x86_64 CPU baseline.** libshr builds with `-mcx16`. GCC still sends 16-byte CAS through libatomic, which picks
   `cmpxchg16b` at runtime. Practically every x86_64 CPU since about 2006 has it, but very early x86_64 CPUs don't.
   This is acceptable; note it in the README.

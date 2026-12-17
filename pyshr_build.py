@@ -15,6 +15,7 @@ ffi.set_source("_pyshr",
         #include <shared.h>
         #include <shared_q.h>
         #include <shared_map.h>
+        #include <shared_skiplist.h>
         #include <time.h>
         #include <stdlib.h>
     """,
@@ -392,6 +393,12 @@ typedef enum
     SM_FAIL_WHEN_FULL
 } sm_full_e;
 
+typedef enum
+{
+    SM_READ_WRITE = 0,
+    SM_READ_ONLY
+} sm_open_e;
+
 extern long shr_map_count(shr_map_s *map);
 extern sh_status_e shr_map_create(shr_map_s **map, char const * const name,
                                   size_t max_size);
@@ -399,6 +406,9 @@ extern sh_status_e shr_map_create_mode(shr_map_s **map, char const * const name,
                                        size_t max_size, sm_full_e when_full);
 extern sm_full_e shr_map_when_full(shr_map_s *map);
 extern sh_status_e shr_map_open(shr_map_s **map, char const * const name);
+extern sh_status_e shr_map_open_mode(shr_map_s **map, char const * const name,
+                                     sm_open_e mode);
+extern bool shr_map_is_read_only(shr_map_s *map);
 extern sh_status_e shr_map_close(shr_map_s **map);
 extern sh_status_e shr_map_destroy(shr_map_s **map);
 extern bool shr_map_is_valid(char const * const name);
@@ -440,6 +450,67 @@ extern long shr_map_mark(shr_map_s *map);
 extern sh_status_e shr_map_wait(shr_map_s *map, long seen,
                                 struct timespec *timeout);
 extern sh_status_e shr_map_wake(shr_map_s *map);
+
+typedef struct shr_sl shr_sl_s;
+
+typedef struct  sl_item
+{
+    sh_status_e status;         // returned status
+    long token;                 // state token of the value returned
+    size_t vlength;             // length of data being returned
+    void *value;                // pointer to data value being returned
+    void *key;                  // shr_sl_next, shr_sl_pop: pointer to key, in the buffer
+    size_t klength;             // shr_sl_next, shr_sl_pop: length of key
+    void *buffer;               // pointer to data buffer
+    size_t buf_size;            // size of buffer
+} sl_item_s;
+
+#define SL_INCLUSIVE 1
+#define SL_KEYS_ONLY 2
+
+typedef enum
+{
+    SL_FAIL_WHEN_FULL = 0,
+    SL_EVICT_LOW,
+    SL_EVICT_HIGH
+} sl_full_e;
+
+typedef enum
+{
+    SL_LOW = 0,
+    SL_HIGH
+} sl_end_e;
+
+typedef enum
+{
+    SL_READ_WRITE = 0,
+    SL_READ_ONLY
+} sl_open_e;
+
+extern sh_status_e shr_sl_create(shr_sl_s **sl, char const * const name,
+                                 size_t max_size, sl_full_e when_full);
+extern sl_full_e shr_sl_when_full(shr_sl_s *sl);
+extern sh_status_e shr_sl_destroy(shr_sl_s **sl);
+extern sh_status_e shr_sl_open(shr_sl_s **sl, char const * const name);
+extern sh_status_e shr_sl_open_mode(shr_sl_s **sl, char const * const name,
+                                    sl_open_e mode);
+extern bool shr_sl_is_read_only(shr_sl_s *sl);
+extern sh_status_e shr_sl_close(shr_sl_s **sl);
+extern sh_status_e shr_sl_add(shr_sl_s *sl, uint8_t *key, size_t klength,
+                              void *value, size_t vlength);
+extern sl_item_s shr_sl_put(shr_sl_s *sl, uint8_t *key, size_t klength,
+                            void *value, size_t vlength,
+                            void **buffer, size_t *buff_size);
+extern sl_item_s shr_sl_get(shr_sl_s *sl, uint8_t *key, size_t klength,
+                            void **buffer, size_t *buff_size);
+extern sl_item_s shr_sl_remove(shr_sl_s *sl, uint8_t *key, size_t klength,
+                               void **buffer, size_t *buff_size);
+extern sl_item_s shr_sl_next(shr_sl_s *sl, uint8_t *key, size_t klength,
+                             int flags, void **buffer, size_t *buff_size);
+extern sl_item_s shr_sl_pop(shr_sl_s *sl, sl_end_e end,
+                            void **buffer, size_t *buff_size);
+extern long shr_sl_count(shr_sl_s *sl);
+extern bool shr_sl_is_valid(char const * const name);
 """)
 
 if __name__ == "__main__":

@@ -17,7 +17,7 @@ import time
 import unittest
 import uuid
 
-from pyshr import (MapAttr, MapItem, ObjectMap, SharedMap, SharedQueue,
+from pyshr import (MapAttr, MapItem, ObjectMap, SharedMap, SharedQueue, SMFull,
                    ShareConflict, ShareException, SHType, SQMode)
 
 
@@ -176,9 +176,49 @@ class SharedMapTest(unittest.TestCase):
                 lim.put('key%d' % i, b'x' * 100)
             self.assertLess(len(lim), 2000)
             self.assertEqual(lim['key1999'], b'x' * 100)
+            self.assertEqual(lim.when_full, SMFull.EVICT_WHEN_FULL)
         finally:
             lim.destroy()
         self.assertFalse(shm_exists(name))
+
+    def test_fail_when_full(self):
+        name = self.name + 'lim'
+        lim = SharedMap(name, 64 * 1024, SMFull.FAIL_WHEN_FULL)
+        try:
+            self.assertEqual(lim.when_full, SMFull.FAIL_WHEN_FULL)
+            with SharedMap(name) as other:
+                self.assertEqual(other.when_full, SMFull.FAIL_WHEN_FULL)
+            # a refusal can depend on the key (its bucket may be full while
+            # other buckets have room), so fill well past the first one
+            accepted, refused = set(), []
+            for i in range(3000):
+                key = 'key%d' % i
+                try:
+                    lim.put(key, b'x' * 100)
+                    accepted.add(key)
+                except ShareException:
+                    # nothing was written since, so it is refused again
+                    refused.append(key)
+                    with self.assertRaises(ShareException):
+                        lim.add(key, b'x' * 100)
+                    with self.assertRaises(ShareException):
+                        lim.setdefault(key, b'x' * 100)
+                    self.assertNotIn(key, lim)
+                self.assertEqual(len(lim), len(accepted))
+            self.assertTrue(refused)
+            self.assertEqual(set(lim.keys()), accepted)
+            kept = sorted(accepted)[0]
+            lim.remove(kept)
+            lim.put(kept, b'y' * 100)
+            self.assertEqual(lim[kept], b'y' * 100)
+            self.assertEqual(len(lim), len(accepted))
+        finally:
+            lim.destroy()
+        self.assertFalse(shm_exists(name))
+        with self.assertRaises(ShareException):
+            SharedMap(name, 4096, 2)
+        self.assertFalse(shm_exists(name))
+        self.assertEqual(self.m.when_full, SMFull.EVICT_WHEN_FULL)
 
     def test_threads_share_one_object(self):
         errors = []
@@ -326,6 +366,40 @@ class SharedMapTest(unittest.TestCase):
                 t.join()
         self.assertEqual(errors, [])
 
+    def test_read_only(self):
+        self.m['a'] = 1
+        self.m.putv('parts', [1, 'two'])
+        with self.assertRaises(ShareException):
+            SharedMap('pyshr_test_map_absent', read_only=True)
+        self.assertFalse(shm_exists('pyshr_test_map_absent'))
+        with self.assertRaises(ShareException):
+            SharedMap(self.name, 4096, read_only=True)
+        self.assertFalse(self.m.read_only)
+        ro = SharedMap(self.name, read_only=True)
+        self.assertTrue(ro.read_only)
+        token = ro.get('a').token
+        refused = [lambda: ro.add('b', 2), lambda: ro.addv('b', [2]),
+                   lambda: ro.put('a', 2), lambda: ro.putv('a', [2]),
+                   lambda: ro.update('a', 2, token),
+                   lambda: ro.updatev('a', [2], token),
+                   lambda: ro.remove('a'), lambda: ro.delete('a', token),
+                   lambda: ro.__setitem__('a', 2),
+                   lambda: ro.__delitem__('a'), lambda: ro.pop('a'),
+                   lambda: ro.setdefault('new', 1), lambda: ro.incr('a'),
+                   lambda: ro.put_many({'x': 1}), ro.destroy]
+        for call in refused:
+            with self.assertRaises(ShareException):
+                call()
+        self.assertEqual(ro['a'], 1)
+        self.assertEqual(ro.get_attr('parts').fields[1][1], 3)
+        self.assertEqual(ro.get_select('parts', 1).value, b'two')
+        self.m['b'] = 2
+        self.assertEqual(dict(ro), {'a': 1, 'parts': [1, 'two'], 'b': 2})
+        self.assertIn('b', ro)
+        self.assertEqual(len(ro), 3)
+        ro.close()
+        self.assertEqual(self.m['a'], 1)
+
     def test_iterate_closed_map(self):
         self.m['a'] = 1
         it = self.m.keys()
@@ -348,6 +422,167 @@ def _child_object_incr(om, count):
         om.incr('n')
         om.append('who', os.getpid())
     om.close()
+
+
+def _child_put_later(name, delay):
+    time.sleep(delay)
+    with SharedMap(name) as m:
+        m['from_child'] = os.getpid()
+
+
+class SharedMapWatchTest(unittest.TestCase):
+
+    def setUp(self):
+        self.name = 'pyshr_test_map_%s' % uuid.uuid4().hex
+        self.m = SharedMap(self.name)
+
+    def tearDown(self):
+        if SharedMap.is_valid(self.name):
+            try:
+                self.m.destroy()
+            except ShareException:
+                SharedMap(self.name).destroy()
+        self.assertFalse(shm_exists(self.name))
+
+    def test_changes_count_every_change(self):
+        start = self.m.changes()
+        self.m['a'] = 1
+        self.m['a'] = 2
+        self.m.remove('a')
+        self.m.wake()
+        self.m.remove('absent')
+        self.assertEqual(self.m.changes() - start, 4)
+
+    def test_mark(self):
+        mark = self.m.mark()
+        token = self.m.put('a', 1).token
+        self.assertGreater(token, mark)
+        self.assertGreaterEqual(self.m.mark(), mark)
+
+    def test_wait(self):
+        seen = self.m.changes()
+        start = time.monotonic()
+        self.assertFalse(self.m.wait(seen, 0.2))
+        self.assertGreaterEqual(time.monotonic() - start, 0.19)
+        self.m['a'] = 1
+        self.assertTrue(self.m.wait(seen, 0))
+        self.assertTrue(self.m.wait(seen))
+        stop = threading.Event()
+        stop.set()
+        self.assertFalse(self.m.wait(self.m.changes(), stop=stop))
+        with self.assertRaises(ShareException):
+            self.m.wait(seen, -1)
+
+    def test_wait_woken_by_thread_and_process(self):
+        seen = self.m.changes()
+        threading.Timer(0.2, self.m.put, ('k', 1)).start()
+        start = time.monotonic()
+        self.assertTrue(self.m.wait(seen, 5))
+        self.assertLess(time.monotonic() - start, 2)
+
+        seen = self.m.changes()
+        p = mp.get_context('spawn').Process(target=_child_put_later,
+                                            args=(self.name, 0.3))
+        p.start()
+        self.assertTrue(self.m.wait(seen, 10))
+        p.join()
+        self.assertEqual(self.m['from_child'], p.pid)
+
+    def test_wake(self):
+        seen = self.m.changes()
+        threading.Timer(0.2, self.m.wake).start()
+        self.assertTrue(self.m.wait(seen, 5))
+        self.assertEqual(len(self.m), 0)
+
+    def test_watch_from_now(self):
+        self.m['old'] = 0
+        threading.Timer(0.2, self.m.put_many, ({'a': 1, 'b': 2},)).start()
+        got = dict((k, item.value) for k, item in self.m.watch(timeout=1))
+        self.assertEqual(got, {b'a': [1], b'b': [2]})
+
+    def test_watch_replay_prefix_and_keys_only(self):
+        self.m.put_many({'user:1': 1, 'user:2': 2, 'group:1': 3})
+        got = {k: item.value for k, item in
+               self.m.watch('user:', after_token=0, timeout=0.1)}
+        self.assertEqual(got, {b'user:1': [1], b'user:2': [2]})
+        got = [item.value for _, item in
+               self.m.watch(after_token=0, timeout=0.1, keys_only=True)]
+        self.assertEqual(got, [None, None, None])
+        token = self.m.get('group:1').token
+        self.m['late'] = 4
+        got = [k for k, _ in self.m.watch(after_token=token, timeout=0.1)]
+        self.assertIn(b'late', got)
+        self.assertNotIn(b'user:1', got)
+
+    def test_watch_misses_nothing(self):
+        done = []
+
+        def writer():
+            with SharedMap(self.name) as w:
+                for i in range(3000):
+                    w['k%d' % (i % 300)] = i
+                    if i % 7 == 0:
+                        w.remove('k%d' % ((i + 150) % 300))
+            done.append(True)
+
+        latest = {}
+        t = threading.Thread(target=writer)
+        t.start()
+        for key, item in self.m.watch(after_token=0, timeout=1):
+            if item.token > latest.get(key, (0, None))[0]:
+                latest[key] = (item.token, item.value)
+        t.join()
+        self.assertEqual(done, [True])
+        current = {k.encode(): (self.m.get(k).token, [v])
+                   for k, v in self.m.items()}
+        for key, value in current.items():
+            self.assertEqual(latest.get(key), value)
+
+    def test_watch_stop(self):
+        stop = threading.Event()
+        got = []
+
+        def watcher():
+            for key, _ in self.m.watch(stop=stop):
+                got.append(key)
+
+        t = threading.Thread(target=watcher)
+        t.start()
+        time.sleep(0.2)
+        self.m['a'] = 1
+        time.sleep(0.2)
+        stop.set()
+        self.m.wake()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(got, [b'a'])
+
+    def test_read_only_handle_watches(self):
+        ro = SharedMap(self.name, read_only=True)
+        threading.Timer(0.2, self.m.put, ('a', 1)).start()
+        got = [k for k, _ in ro.watch(timeout=1)]
+        self.assertEqual(got, [b'a'])
+        ro.wake()
+        ro.close()
+        with self.assertRaises(ShareException):
+            ro.changes()
+
+    def test_blocked_watch_is_interruptible(self):
+        code = ('import pyshr\n'
+                'm = pyshr.SharedMap(%r)\n'
+                'print("ready", flush=True)\n'
+                'try:\n'
+                '    for _ in m.watch():\n'
+                '        pass\n'
+                'except KeyboardInterrupt:\n'
+                '    print("interrupted", flush=True)\n' % self.name)
+        p = subprocess.Popen([sys.executable, '-c', code], env=dict(os.environ),
+                             stdout=subprocess.PIPE, text=True)
+        self.assertEqual(p.stdout.readline().strip(), 'ready')
+        time.sleep(0.3)
+        p.send_signal(signal.SIGINT)
+        out, _ = p.communicate(timeout=5)
+        self.assertEqual(out.strip(), 'interrupted')
 
 
 class SharedMapConvenienceTest(unittest.TestCase):
@@ -429,6 +664,12 @@ class SharedMapConvenienceTest(unittest.TestCase):
             p.join(30)
             self.assertEqual(p.exitcode, 0)
         self.assertEqual(self.m['n'], 2000)
+
+
+def _child_object_put_later(om, delay):
+    time.sleep(delay)
+    om['from_child'] = {'pid': os.getpid()}
+    om.close()
 
 
 class ObjectMapTest(unittest.TestCase):
@@ -569,6 +810,131 @@ class ObjectMapTest(unittest.TestCase):
             list(om.items())
         del om, it
         gc.collect()
+
+    def test_read_only(self):
+        with self.assertRaises(ShareException):
+            ObjectMap(read_only=True)
+        name = 'pyshr_test_objmap_%s' % uuid.uuid4().hex
+        with self.assertRaises(ShareException):
+            ObjectMap(name=name, read_only=True)
+        self.assertFalse(shm_exists(name))
+        with ObjectMap(name=name) as rw:
+            rw['k'] = [1]
+            ro = ObjectMap(name=name, read_only=True)
+            self.assertTrue(ro.read_only)
+            self.assertFalse(rw.read_only)
+            for call in (lambda: ro.__setitem__('k', 2),
+                         lambda: ro.__delitem__('k'), lambda: ro.pop('k'),
+                         lambda: ro.setdefault('n', 1), lambda: ro.incr('n'),
+                         lambda: ro.append('k', 2), lambda: ro.update(k=2),
+                         ro.destroy):
+                with self.assertRaises(ShareException):
+                    call()
+            rw['k2'] = {'v': 2}
+            self.assertEqual(dict(ro), {'k': [1], 'k2': {'v': 2}})
+            again = pickle.loads(pickle.dumps(ro))
+            self.assertTrue(again.read_only)
+            with self.assertRaises(ShareException):
+                again['x'] = 1
+            self.assertEqual(again['k'], [1])
+            again.close()
+            ro.close()
+            rw.destroy()
+        self.assertFalse(shm_exists(name))
+
+    def test_when_full(self):
+        with ObjectMap(64 * 1024) as om:
+            self.assertEqual(om.when_full, SMFull.EVICT_WHEN_FULL)
+            for i in range(2000):
+                om['k%d' % i] = 'x' * 100
+            self.assertLess(len(om), 2000)
+            om.destroy()
+        with ObjectMap(64 * 1024, when_full=SMFull.FAIL_WHEN_FULL) as om:
+            self.assertEqual(om.when_full, SMFull.FAIL_WHEN_FULL)
+            accepted, refused = set(), []
+            for i in range(2000):
+                try:
+                    om['k%d' % i] = 'x' * 100
+                    accepted.add('k%d' % i)
+                except ShareException:
+                    refused.append('k%d' % i)
+                    with self.assertRaises(ShareException):
+                        om.setdefault('k%d' % i, 'x' * 100)
+            self.assertTrue(refused)
+            self.assertEqual(set(om), accepted)
+            again = pickle.loads(pickle.dumps(om))
+            self.assertEqual(again.when_full, SMFull.FAIL_WHEN_FULL)
+            again.close()
+            om.destroy()
+        name = 'pyshr_test_objmap_%s' % uuid.uuid4().hex
+        with ObjectMap(4096, name=name, when_full=SMFull.FAIL_WHEN_FULL) as om:
+            self.assertEqual(om.when_full, SMFull.FAIL_WHEN_FULL)
+            with ObjectMap(name=name, read_only=True) as ro:
+                self.assertEqual(ro.when_full, SMFull.FAIL_WHEN_FULL)
+            om.destroy()
+        self.assertFalse(shm_exists(name))
+        with self.assertRaises(ShareException):
+            ObjectMap(4096, when_full=5)
+
+    def test_watch(self):
+        with ObjectMap() as om:
+            om['old'] = 0
+            threading.Timer(0.2, om.update,
+                            ({'a': {'x': [1]}, b'\xff': (2,)},)).start()
+            got = dict(om.watch(timeout=1))
+            self.assertEqual(got, {'a': {'x': [1]}, b'\xff': (2,)})
+            om.update({'user:1': 1, 'user:2': 2})
+            self.assertEqual(dict(om.watch('user:', after_token=0, timeout=0.1)),
+                             {'user:1': 1, 'user:2': 2})
+            self.assertEqual(len(dict(om.watch(after_token=0, timeout=0.1))), 5)
+            om.destroy()
+
+    def test_watch_stop_wake_and_close(self):
+        om = ObjectMap()
+        stop = threading.Event()
+        got, errors = [], []
+
+        def watcher(stop=None):
+            try:
+                for key, value in om.watch(stop=stop):
+                    got.append((key, value))
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=watcher, args=(stop,))
+        t.start()
+        time.sleep(0.2)
+        om['a'] = [1]
+        time.sleep(0.2)
+        stop.set()
+        om.wake()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual((got, errors), ([('a', [1])], []))
+
+        t = threading.Thread(target=watcher)
+        t.start()
+        time.sleep(0.2)
+        om.close()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], ValueError)
+        with self.assertRaises(ValueError):
+            om.wake()
+        del om
+        gc.collect()
+
+    def test_watch_sees_child_process(self):
+        with ObjectMap() as om:
+            p = mp.get_context('spawn').Process(target=_child_object_put_later,
+                                                args=(om, 0.3))
+            p.start()
+            got = dict(om.watch(timeout=5))
+            p.join()
+            self.assertEqual(p.exitcode, 0)
+            self.assertEqual(got, {'from_child': {'pid': p.pid}})
+            om.destroy()
 
     def test_iteration_of_foreign_value(self):
         with ObjectMap() as om:
