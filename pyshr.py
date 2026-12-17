@@ -25,7 +25,7 @@ __all__ = [
     "__email__", "__license__", "__libshr_version__", 'ShareException',
     'ShareConflict', 'SHType', 'SQMode', 'SQEvent', 'SharedQueue', 'Queue',
     'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr', 'ObjectMap',
-    'SharedSkiplist', 'SkipItem', 'SLFull'
+    'SharedSkiplist', 'SkipItem', 'SLFull', 'QueueHead'
 ]
 
 
@@ -276,6 +276,14 @@ class _RecvBuffer:
             self.size[0] = 0
 
     __del__ = free
+
+
+QueueHead = namedtuple('QueueHead', ['added', 'id'])
+QueueHead.__doc__ = ''' the oldest item of a SharedQueue, from SharedQueue.head()
+
+    added - (tv_sec, tv_nsec) when the item was added (CLOCK_REALTIME)
+    id    - unique id of the item
+'''
 
 
 class SharedQueue:
@@ -596,6 +604,25 @@ class SharedQueue:
         if status:
             raise ShareException('last_empty', ShareError.text[status])
         return (ts.tv_sec, ts.tv_nsec)
+
+    def head(self):
+        ''' QueueHead(added, id) of the oldest item, without removing it, or
+            None if the queue is empty
+
+            added - (tv_sec, tv_nsec) when the item was added, on the
+                    CLOCK_REALTIME clock that time.time_ns() also reads
+            id    - unique id of the item: the same id from two calls means
+                    nothing was removed from the front in between; ids are
+                    not consecutive, so their difference is not a count
+        '''
+        ts = ffi.new('struct timespec *')
+        ident = ffi.new('long *')
+        status = lib.shr_q_head(self._handle(), ts, ident)
+        if status == lib.SH_ERR_EMPTY:
+            return None
+        if status:
+            raise ShareException('head', ShareError.text[status])
+        return QueueHead((int(ts.tv_sec), int(ts.tv_nsec)), int(ident[0]))
 
     def discard(self, flag):
         ''' discard items that exceed expiration time limit

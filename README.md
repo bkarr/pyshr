@@ -241,6 +241,15 @@ empty, or the timeout expired). Several threads may remove from the same
 | `call_count()` | Number of blocked remove calls |
 | `last_empty()` | `(seconds, nanoseconds)` timestamp of the last time the queue went from empty to non-empty |
 | `exceeds_idle_time(time)` | `True` if no item has been added within `time` seconds |
+| `head()` | `QueueHead(added, id)` for the oldest item, without removing it, or `None` if the queue is empty. `added` is the `(seconds, nanoseconds)` it was added |
+
+`head()` shows how long the front item has waited and whether the queue is
+moving. Its age is `time.time_ns()` less `added`, since both use the
+`CLOCK_REALTIME` clock. The same `id` from two calls means nothing was removed
+from the front in between, telling a stalled queue from a busy one. Ids are
+unique but not consecutive, so their difference is not a count. In adaptive
+LIFO mode it reports the front of the queue, or the top of the stack if every
+item is stacked.
 
 ### Events and signals
 

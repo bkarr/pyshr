@@ -93,6 +93,8 @@ SharedQueue supports two paradigms:
 4. **Close**: `close()` - detaches from queue, preserves it for other processes
 5. **Destroy**: `destroy()` - removes queue from system
 
+`head()` wraps `shr_q_head` (in libshr 0.19.0, so it also builds on master): `QueueHead(added, id)` with `added` as `(tv_sec, tv_nsec)`, the same form as `last_empty()`, or `None` on `SH_ERR_EMPTY`
+
 ### SharedMap
 
 - `SharedMap(name, max_size=0)` opens `name` if it exists and `max_size` is 0, otherwise creates it (same rule as `SharedQueue`). `max_size` must be 0 or a multiple of 4096; a limited map evicts least recently written values
@@ -104,7 +106,7 @@ SharedQueue supports two paradigms:
 - Conveniences: `get_value`, `pop`, `setdefault` (atomic via add), `put_many` (dict-style bulk put; `update` is taken by libshr's token-checked update), `modify`/`incr`/`append`, and `with` (closes unless already closed). `SharedQueue` also has `with`
 - `modify` is the module-level `_modify()` compare-and-swap loop: `get`, `fn(value)`, then `_store('update', ..., token)`, retrying on `ShareConflict` or `KeyError`, or `_store('add', ...)` with `fn(default)` for an absent key. Encoding and decoding go through `_encode(value, item)` / `_decode(item)`, which `ObjectMap` replaces with pickling. A list result is stored as parts, keeping the replaced value's `repr`
 - Iteration: `scan(prefix=None, after_token=0, keys_only=False)` wraps `shr_map_scan` and yields `(key bytes, MapItem)`, with `MapItem.value` None when `keys_only` (libshr leaves `vector` NULL then, so it must not go through `_item()`). It may repeat keys if the index grows. `keys()`/`items()`/`values()`/`__iter__` take an optional prefix, drop repeats with a set of seen keys, return keys as str when valid UTF-8 (else bytes) and values as `m[key]` does; they are iterators, not views. The shared repeat-dropping loop is `SharedMap._unique()`
-- libshr's change notification (`shr_map_changes`/`mark`/`wait`/`wake`), the map's fail-when-full mode (`shr_map_create_mode`, `shr_map_when_full`) and `shr_q_head` are declared in `pyshr_build.py` but not wrapped in `pyshr.py`
+- libshr's change notification (`shr_map_changes`/`mark`/`wait`/`wake`) and the map's fail-when-full mode (`shr_map_create_mode`, `shr_map_when_full`) are declared in `pyshr_build.py` but not wrapped in `pyshr.py`
 - `sm_item_s` must match libshr's header exactly (it gained `key`/`klength` for scan); a mismatch makes every map call fail with cffi's "wrong total size" error
 - `get_select(length=None)` calls `get_attr` first to find the field length (libshr allocates `length` bytes up front), so it is two lookups
 
@@ -157,7 +159,7 @@ Tests use `unittest` (pytest is not required) and need the built `_pyshr` extens
 PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s tests
 ```
 
-`tests/test_queue.py` covers the SharedQueue fixes and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). `tests/test_map.py` covers `SharedMap` (typed and multi-part values, tokens and conflicts, select/attr, scan and iteration, eviction, threads, processes, conveniences and exact `incr` under thread and process contention), `ObjectMap` (dict methods, iteration, ownership, named maps, read-only, fork/spawn, owner-crash cleanup), `SharedMap` read-only, and the renamed `SHType` values. `tests/test_skiplist.py` covers `SharedSkiplist` (order, `next`, ranges, `pop_low`/`pop_high`, dict access, read-only, the three full modes, threads popping and walking, processes). Tests should leave nothing behind in `/dev/shm`. The two owner-crash tests (queue and `ObjectMap`) each print a resource_tracker "leaked shared_memory" warning; that is expected.
+`tests/test_queue.py` covers the SharedQueue fixes, `head()`, and `Queue` (threads, fork/spawn/forkserver, owner-crash cleanup, Ctrl-C while blocked). `tests/test_map.py` covers `SharedMap` (typed and multi-part values, tokens and conflicts, select/attr, scan and iteration, eviction, threads, processes, conveniences and exact `incr` under thread and process contention), `ObjectMap` (dict methods, iteration, ownership, named maps, read-only, fork/spawn, owner-crash cleanup), `SharedMap` read-only, and the renamed `SHType` values. `tests/test_skiplist.py` covers `SharedSkiplist` (order, `next`, ranges, `pop_low`/`pop_high`, dict access, read-only, the three full modes, threads popping and walking, processes). Tests should leave nothing behind in `/dev/shm`. The two owner-crash tests (queue and `ObjectMap`) each print a resource_tracker "leaked shared_memory" warning; that is expected.
 
 ## Line Endings
 

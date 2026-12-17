@@ -16,7 +16,8 @@ import time
 import unittest
 import uuid
 
-from pyshr import Queue, SharedQueue, ShareException, SimpleQueue, SQMode
+from pyshr import (Queue, QueueHead, SharedQueue, ShareException, SimpleQueue,
+                   SQMode)
 
 
 def shm_exists(name):
@@ -74,6 +75,29 @@ class SharedQueueFixesTest(unittest.TestCase):
         with self.assertRaises(ShareException):
             self.q.destroy()
         self.assertFalse(shm_exists(self.name))
+
+    def test_head(self):
+        self.assertIsNone(self.q.head())
+        before = time.time_ns()
+        self.q.add('first')
+        after = time.time_ns()
+        self.q.add('second')
+        head = self.q.head()
+        self.assertIsInstance(head, QueueHead)
+        sec, nsec = head.added
+        self.assertTrue(before <= sec * 10**9 + nsec <= after)
+        self.assertEqual(self.q.head(), head)
+        self.assertEqual(self.q.count(), 2)
+        self.assertEqual(self.q.remove(), [b'first'])
+        second = self.q.head()
+        self.assertNotEqual(second.id, head.id)
+        self.assertGreaterEqual(second.added, head.added)
+        self.q.remove()
+        self.assertIsNone(self.q.head())
+        self.q.close()
+        with self.assertRaises(ShareException):
+            self.q.head()
+        self.q = SharedQueue(self.name, SQMode.READWRITE)
 
     def test_receive_buffer_is_per_thread(self):
         main_buf = self.q.buff
