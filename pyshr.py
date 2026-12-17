@@ -25,7 +25,7 @@ __all__ = [
     "__email__", "__license__", "__libshr_version__", 'ShareException',
     'ShareConflict', 'SHType', 'SQMode', 'SQEvent', 'SharedQueue', 'Queue',
     'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr', 'ObjectMap',
-    'SharedSkiplist', 'SkipItem', 'SLFull', 'QueueHead'
+    'SharedSkiplist', 'SkipItem', 'SLFull', 'QueueHead', 'SMFull'
 ]
 
 
@@ -752,6 +752,16 @@ def _modify(m, key, fn, default, encode=None, decode=None):
             continue
 
 
+class SMFull():
+    ''' what an add or put does when a SharedMap is at its size limit '''
+    EVICT_WHEN_FULL = 0     # evict the least recently written values
+    FAIL_WHEN_FULL = 1      # fail with ShareException, changing nothing
+
+    @staticmethod
+    def is_valid(mode):
+        return isinstance(mode, int) and SMFull.EVICT_WHEN_FULL <= mode <= SMFull.FAIL_WHEN_FULL
+
+
 MapItem = namedtuple('MapItem', ['value', 'token', 'type'])
 MapItem.__doc__ = ''' value held by a SharedMap key
 
@@ -798,12 +808,16 @@ class SharedMap:
             raise ShareException('is_valid', ShareError.text[lib.SH_ERR_ARG])
         return lib.shr_map_is_valid(name.encode(encoding = 'utf-8'))
 
-    def __init__(self, name, max_size=0, *, read_only=False):
+    def __init__(self, name, max_size=0, when_full=SMFull.EVICT_WHEN_FULL, *,
+                 read_only=False):
         ''' open map name if it exists and max_size is 0, otherwise create it
             name - string name of map
-            max_size - memory limit in bytes, a multiple of 4096, at which
-                       the map evicts its least recently written values to
-                       make room; 0 means no limit
+            max_size - memory limit in bytes, a multiple of 4096; 0 means no
+                       limit
+            when_full - SMFull: at the limit, evict the least recently
+                        written values to make room (EVICT_WHEN_FULL), or
+                        raise ShareException and change nothing
+                        (FAIL_WHEN_FULL); set when the map is created
             read_only - open an existing map (never create one) so that
                         calls that change it raise ShareException; advisory,
                         guarding against mistakes rather than other processes
@@ -814,6 +828,9 @@ class SharedMap:
         if not isinstance(max_size, int) or max_size < 0:
             raise ShareException('constructor',
                                  ShareError.text[lib.SH_ERR_ARG], max_size)
+        if not SMFull.is_valid(when_full):
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], when_full)
         if read_only and max_size:
             raise ShareException('constructor',
                                  'read_only opens an existing map: no max_size')
@@ -830,7 +847,8 @@ class SharedMap:
             if status:
                 raise ShareException('open', ShareError.text[status])
         else:
-            status = lib.shr_map_create(self.pm, name, max_size)
+            status = lib.shr_map_create_mode(self.pm, name, max_size,
+                                             when_full)
             if status:
                 raise ShareException('create', ShareError.text[status])
 
@@ -859,6 +877,11 @@ class SharedMap:
     def read_only(self):
         ''' True if this handle was opened with read_only=True '''
         return bool(lib.shr_map_is_read_only(self._handle()))
+
+    @property
+    def when_full(self):
+        ''' SMFull value: what an add or put does at the size limit '''
+        return int(lib.shr_map_when_full(self._handle()))
 
     def destroy(self):
         ''' remove map from the system '''

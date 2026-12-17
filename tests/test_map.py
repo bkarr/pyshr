@@ -17,7 +17,7 @@ import time
 import unittest
 import uuid
 
-from pyshr import (MapAttr, MapItem, ObjectMap, SharedMap, SharedQueue,
+from pyshr import (MapAttr, MapItem, ObjectMap, SharedMap, SharedQueue, SMFull,
                    ShareConflict, ShareException, SHType, SQMode)
 
 
@@ -176,9 +176,49 @@ class SharedMapTest(unittest.TestCase):
                 lim.put('key%d' % i, b'x' * 100)
             self.assertLess(len(lim), 2000)
             self.assertEqual(lim['key1999'], b'x' * 100)
+            self.assertEqual(lim.when_full, SMFull.EVICT_WHEN_FULL)
         finally:
             lim.destroy()
         self.assertFalse(shm_exists(name))
+
+    def test_fail_when_full(self):
+        name = self.name + 'lim'
+        lim = SharedMap(name, 64 * 1024, SMFull.FAIL_WHEN_FULL)
+        try:
+            self.assertEqual(lim.when_full, SMFull.FAIL_WHEN_FULL)
+            with SharedMap(name) as other:
+                self.assertEqual(other.when_full, SMFull.FAIL_WHEN_FULL)
+            # a refusal can depend on the key (its bucket may be full while
+            # other buckets have room), so fill well past the first one
+            accepted, refused = set(), []
+            for i in range(3000):
+                key = 'key%d' % i
+                try:
+                    lim.put(key, b'x' * 100)
+                    accepted.add(key)
+                except ShareException:
+                    refused.append(key)
+                self.assertEqual(len(lim), len(accepted))
+            self.assertTrue(refused)
+            self.assertEqual(set(lim.keys()), accepted)
+            last = refused[-1]
+            with self.assertRaises(ShareException):
+                lim.add(last, b'x' * 100)
+            with self.assertRaises(ShareException):
+                lim.setdefault(last, b'x' * 100)
+            self.assertNotIn(last, lim)
+            kept = sorted(accepted)[0]
+            lim.remove(kept)
+            lim.put(kept, b'y' * 100)
+            self.assertEqual(lim[kept], b'y' * 100)
+            self.assertEqual(len(lim), len(accepted))
+        finally:
+            lim.destroy()
+        self.assertFalse(shm_exists(name))
+        with self.assertRaises(ShareException):
+            SharedMap(name, 4096, 2)
+        self.assertFalse(shm_exists(name))
+        self.assertEqual(self.m.when_full, SMFull.EVICT_WHEN_FULL)
 
     def test_threads_share_one_object(self):
         errors = []

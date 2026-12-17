@@ -321,17 +321,28 @@ m.close()                          # detach; the map stays for other processes
 
 | Call | Description |
 |---|---|
-| `SharedMap(name, max_size=0)` | Open map `name` if it exists and `max_size` is 0; otherwise create it |
+| `SharedMap(name, max_size=0, when_full=SMFull.EVICT_WHEN_FULL)` | Open map `name` if it exists and `max_size` is 0; otherwise create it |
 | `SharedMap(name, read_only=True)` | Open the existing map `name` read-only (never creates it) |
 | `SharedMap.is_valid(name)` | `True` if map `name` exists |
 | `read_only` | `True` if this handle was opened read-only |
+| `when_full` | The map's `SMFull` mode, from any handle |
 | `close()` | Detach from the map; it remains for other processes |
 | `destroy()` | Remove the map from the system |
 
-`max_size` is a memory limit in bytes and must be a multiple of 4096. When a map
-with a limit is full, adding a value evicts the least recently written values to
-make room. Without a limit (0), the map grows as needed, and an add that cannot
-get memory raises `ShareException`. As with `SharedQueue`, using a map after
+`max_size` is a memory limit in bytes and must be a multiple of 4096. What a map
+does at its limit is set when it is created, by `when_full`:
+
+- `SMFull.EVICT_WHEN_FULL` (the default): adding a value evicts the least
+  recently written values to make room.
+- `SMFull.FAIL_WHEN_FULL`: nothing is evicted. An add or put that needs memory
+  the limit does not allow raises `ShareException` and changes nothing. A
+  refusal can depend on the key, since a key whose part of the index is full
+  can be refused while others still fit. Removing keys frees memory for later
+  calls, but freed blocks are not merged, so a map full of small values may
+  still refuse a large one.
+
+Without a limit (0), the map grows as needed, and an add that cannot get memory
+raises `ShareException`. As with `SharedQueue`, using a map after
 `close()` or `destroy()` raises `ShareException`.
 
 On a read-only handle, every call that would change the map (`add`, `put`,

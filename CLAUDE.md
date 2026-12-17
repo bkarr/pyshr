@@ -60,7 +60,7 @@ The build process:
   - `ShareException`: Exception class for queue errors
   - `Queue` / `SimpleQueue`: drop-in replacements for `multiprocessing.Queue` / `multiprocessing.SimpleQueue`, built on `SharedQueue`
   - `ObjectMap`: `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership/cleanup model
-  - `SharedSkiplist`: wrapper for libshr's `shared_skiplist`, returning `SkipItem(key, value, token)`; `SLFull` gives its full modes
+  - `SharedSkiplist`: wrapper for libshr's `shared_skiplist`, returning `SkipItem(key, value, token)`; `SLFull` gives its full modes (`SMFull` does for `SharedMap`)
   - `SharedMap`: wrapper for libshr's `shared_map`, returning `MapItem(value, token, type)` / `MapAttr(type, length, fields, token)`; `ShareConflict` (a `ShareException`) carries the current `MapItem` when a token-checked operation fails
 - Module-level `_to_vector()` / `_to_list()` convert between Python values and `sh_vec_s` parts; `SharedQueue` and `SharedMap` share them
 
@@ -97,7 +97,7 @@ SharedQueue supports two paradigms:
 
 ### SharedMap
 
-- `SharedMap(name, max_size=0)` opens `name` if it exists and `max_size` is 0, otherwise creates it (same rule as `SharedQueue`). `max_size` must be 0 or a multiple of 4096; a limited map evicts least recently written values
+- `SharedMap(name, max_size=0, when_full=SMFull.EVICT_WHEN_FULL)` opens `name` if it exists and `max_size` is 0, otherwise creates it with `shr_map_create_mode` (same rule as `SharedQueue`; `when_full` is ignored when opening). `max_size` must be 0 or a multiple of 4096. `SMFull` mirrors `sm_full_e`: a limited map evicts least recently written values (`EVICT_WHEN_FULL`) or refuses with `SH_ERR_NOMEM` -> `ShareException` (`FAIL_WHEN_FULL`). The refusal is per key (a full bucket that cannot grow refuses its keys while other buckets have room), so tests must not assume the first refusal means the map is full. `when_full` property wraps `shr_map_when_full`
 - `SharedMap(name, read_only=True)` calls `shr_map_open_mode(SM_READ_ONLY)`: it never creates, and `max_size` must be 0. libshr refuses changing calls with `SH_ERR_ACCESS`, which the existing status paths raise as `ShareException`; the `read_only` property calls `shr_map_is_read_only`. The mode is advisory (libshr keeps the memory writable)
 - Bytes-like values go through `shr_map_add/put/update`; any other single value goes through the `*v` form as one typed part, so it round-trips as its Python type. The `*v` methods take a list of parts and a `repr` (default `SH_TUPLE_T`)
 - libshr returns the replaced or removed value from put/update/remove/delete and the conflicting value on `SH_ERR_CONFLICT`; the wrapper returns these as `MapItem`. `put` of a new key returns `MapItem(None, token, None)`
@@ -107,7 +107,6 @@ SharedQueue supports two paradigms:
 - `modify` is the module-level `_modify()` compare-and-swap loop: `get`, `fn(value)`, then `_store('update', ..., token)`, retrying on `ShareConflict` or `KeyError`, or `_store('add', ...)` with `fn(default)` for an absent key. Encoding and decoding go through `_encode(value, item)` / `_decode(item)`, which `ObjectMap` replaces with pickling. A list result is stored as parts, keeping the replaced value's `repr`
 - Iteration: `scan(prefix=None, after_token=0, keys_only=False)` wraps `shr_map_scan` and yields `(key bytes, MapItem)`, with `MapItem.value` None when `keys_only` (libshr leaves `vector` NULL then, so it must not go through `_item()`). It may repeat keys if the index grows. `keys()`/`items()`/`values()`/`__iter__` take an optional prefix, drop repeats with a set of seen keys, return keys as str when valid UTF-8 (else bytes) and values as `m[key]` does; they are iterators, not views. The shared repeat-dropping loop is `SharedMap._unique()`
 - Change notification: `changes()`/`mark()`/`wake()` wrap `shr_map_changes`/`mark`/`wake`. `wait(seen, timeout, stop)` calls `shr_map_wait` in `_POLL_INTERVAL` slices, since libshr's wait ignores signals, checking `stop.is_set()` between slices. `watch()` is libshr's documented feed loop: `seen = changes()`, `mark = mark()`, `scan(after_token=last)`, `last = mark`, `wait(seen)`; `after_token=None` starts from `mark()`. It yields what `scan()` yields, may repeat keys (the mark lags) and never reports removals
-- The map's fail-when-full mode (`shr_map_create_mode`, `shr_map_when_full`) is declared in `pyshr_build.py` but not wrapped in `pyshr.py`
 - `sm_item_s` must match libshr's header exactly (it gained `key`/`klength` for scan); a mismatch makes every map call fail with cffi's "wrong total size" error
 - `get_select(length=None)` calls `get_attr` first to find the field length (libshr allocates `length` bytes up front), so it is two lookups
 
