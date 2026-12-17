@@ -29,11 +29,10 @@ pyshr provides five parts:
 
 - Linux (libshr uses POSIX shared memory and semaphores)
 - Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
-- [libshr](https://github.com/bkarr/libshr)'s `future` branch, newer than the
-  0.19.0 release (it adds `shared_skiplist.h` and read-only opens), installed
-  with `shared.h`, `shared_q.h`, `shared_map.h` and `shared_skiplist.h` on the
-  include path and `libshr` on the library path. The 0.19.0 release builds
-  pyshr 0.5.0, not this branch
+- [libshr](https://github.com/bkarr/libshr) 0.20.0 or later, installed with
+  `shared.h`, `shared_q.h`, `shared_map.h` and `shared_skiplist.h` on the
+  include path and `libshr` on the library path. For libshr 0.19.0, use pyshr
+  0.5.0
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
 - libatomic (part of GCC's runtime). libshr uses 128-bit compare-and-swap, which
   is provided by libatomic, so the extension module links against it.

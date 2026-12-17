@@ -8,12 +8,12 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 ## Branches
 
-- **master**: targets libshr 0.19.0 (released v0.5.0). libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
-- **future**: targets libshr's `future` branch after the 0.19.0 release, which adds `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`). libshr's `VERSION` still says 0.19.0 there, so the version number does not tell the two apart; this branch does not build against the 0.19.0 release
+- **master**: targets libshr 0.20.0 (released v0.6.0), which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **future**: merged into master for v0.6.0; new work for libshr's `future` branch goes here
 
 ## Dependencies
 
-- **libshr**: 0.19.0 or later for master; libshr's `future` branch (after 0.19.0) for pyshr's future branch (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.20.0 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 - **libatomic**: Required for 128-bit atomic operations on x86_64
@@ -93,7 +93,7 @@ SharedQueue supports two paradigms:
 4. **Close**: `close()` - detaches from queue, preserves it for other processes
 5. **Destroy**: `destroy()` - removes queue from system
 
-`head()` wraps `shr_q_head` (in libshr 0.19.0, so it also builds on master): `QueueHead(added, id)` with `added` as `(tv_sec, tv_nsec)`, the same form as `last_empty()`, or `None` on `SH_ERR_EMPTY`
+`head()` wraps `shr_q_head` (added in libshr 0.19.0): `QueueHead(added, id)` with `added` as `(tv_sec, tv_nsec)`, the same form as `last_empty()`, or `None` on `SH_ERR_EMPTY`
 
 ### SharedMap
 
@@ -140,8 +140,8 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.5.0)
-- `__libshr_version__`: minimum required libshr version (current: 0.19.0)
+- `__version__`: pyshr package version (current: 0.6.0)
+- `__libshr_version__`: minimum required libshr version (current: 0.20.0)
 
 ## Platform Compatibility
 
@@ -164,6 +164,17 @@ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.6.0
+
+Requires libshr 0.20.0.
+
+1. **`SharedSkiplist`** - Wrapper for libshr's `shared_skiplist`: an ordered key/value map and priority queue (`add`/`put`/`get`/`remove`, `next`, `pop_low`/`pop_high`, `walk`/`keys`/`items`/`values` over a start/stop range, `dict`-style access, `SLFull` modes). Keys and values come back as `bytes`
+2. **Read-only maps** - `SharedMap(name, read_only=True)` and `ObjectMap(name=..., read_only=True)`; changing calls raise `ShareException`
+3. **Change notification** - `SharedMap.watch()` / `ObjectMap.watch()`, plus `changes()`, `mark()`, `wait()` and `wake()`
+4. **Fail-when-full maps** - `when_full=SMFull.FAIL_WHEN_FULL` for `SharedMap` and `ObjectMap`, and a `when_full` property
+5. **`SharedQueue.head()`** - Time added and id of the oldest item, without removing it
+6. **Fix** - `ObjectMap.destroy()` marked the map closed before libshr's destroy, so a refused destroy (read-only) left it unusable
 
 ## Changes in v0.5.0
 

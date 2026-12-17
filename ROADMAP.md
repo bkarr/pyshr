@@ -316,7 +316,7 @@ New functionality is added alongside existing code, never replacing it.
 
 ## Version Planning
 
-**Current**: 0.5.0 (SharedMap and ObjectMap on libshr 0.19.0; earlier: 0.4.0 multiprocessing-compatible Queue, SharedQueue bug fixes)
+**Current**: 0.6.0 (SharedSkiplist, read-only maps, map change notification and fail-when-full mode, SharedQueue.head() on libshr 0.20.0; earlier: 0.5.0 SharedMap and ObjectMap on libshr 0.19.0, 0.4.0 multiprocessing-compatible Queue)
 
 **Proposed Roadmap** (All Non-Breaking):
 - **0.5.0**: After Sprint 1 (context managers, exception hierarchy, try_remove())
