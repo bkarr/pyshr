@@ -24,7 +24,8 @@ __all__ = [
     "__title__", "__summary__", "__uri__", "__version__", "__author__",
     "__email__", "__license__", "__libshr_version__", 'ShareException',
     'ShareConflict', 'SHType', 'SQMode', 'SQEvent', 'SharedQueue', 'Queue',
-    'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr', 'ObjectMap'
+    'SimpleQueue', 'SharedMap', 'MapItem', 'MapAttr', 'ObjectMap',
+    'SharedSkiplist', 'SkipItem', 'SLFull'
 ]
 
 
@@ -762,12 +763,15 @@ class SharedMap:
             raise ShareException('is_valid', ShareError.text[lib.SH_ERR_ARG])
         return lib.shr_map_is_valid(name.encode(encoding = 'utf-8'))
 
-    def __init__(self, name, max_size=0):
+    def __init__(self, name, max_size=0, *, read_only=False):
         ''' open map name if it exists and max_size is 0, otherwise create it
             name - string name of map
             max_size - memory limit in bytes, a multiple of 4096, at which
                        the map evicts its least recently written values to
                        make room; 0 means no limit
+            read_only - open an existing map (never create one) so that
+                        calls that change it raise ShareException; advisory,
+                        guarding against mistakes rather than other processes
         '''
         if name is None or not isinstance(name, str):
             raise ShareException('constructor',
@@ -775,11 +779,18 @@ class SharedMap:
         if not isinstance(max_size, int) or max_size < 0:
             raise ShareException('constructor',
                                  ShareError.text[lib.SH_ERR_ARG], max_size)
+        if read_only and max_size:
+            raise ShareException('constructor',
+                                 'read_only opens an existing map: no max_size')
 
         self._local = threading.local()
         name = name.encode(encoding = 'utf-8')
         self.pm = ffi.new("shr_map_s *[1]")
-        if lib.shr_map_is_valid(name) and max_size == 0:
+        if read_only:
+            status = lib.shr_map_open_mode(self.pm, name, lib.SM_READ_ONLY)
+            if status:
+                raise ShareException('open', ShareError.text[status])
+        elif lib.shr_map_is_valid(name) and max_size == 0:
             status = lib.shr_map_open(self.pm, name)
             if status:
                 raise ShareException('open', ShareError.text[status])
@@ -808,6 +819,11 @@ class SharedMap:
         rb = getattr(self._local, 'rb', None)
         if rb is not None:
             rb.free()
+
+    @property
+    def read_only(self):
+        ''' True if this handle was opened with read_only=True '''
+        return bool(lib.shr_map_is_read_only(self._handle()))
 
     def destroy(self):
         ''' remove map from the system '''
@@ -1218,31 +1234,37 @@ class ObjectMap:
 
         ObjectMap(max_size, name=name) opens or creates a named map instead,
         which outlives every process until destroy() is called.
+        ObjectMap(name=name, read_only=True) opens an existing named map so
+        that changing it raises ShareException (see SharedMap).
 
         keys(), items(), values() and iteration work as for SharedMap: other
         writers carry on while iterating, each key is returned once, and keys
         come back as str if they are valid UTF-8, otherwise as bytes.
     '''
 
-    def __init__(self, max_size=0, *, name=None):
+    def __init__(self, max_size=0, *, name=None, read_only=False):
         ''' max_size - memory limit in bytes (a multiple of 4096) at which
                        least recently written values are evicted, 0 for none
             name - open or create this named map instead of a private one
+            read_only - open the existing named map name read-only
         '''
         if name is None:
+            if read_only:
+                raise ShareException('ObjectMap', 'read_only needs a name')
             name = 'pyshr_map_%d_%s' % (os.getpid(), uuid.uuid4().hex)
             sm = SharedMap(name, max_size)
             resource_tracker.register('/' + name, 'shared_memory')
             owner = True
         else:
-            sm = SharedMap(name, max_size)
+            sm = SharedMap(name, max_size, read_only=read_only)
             owner = False
-        self._setup(sm, name, max_size, owner)
+        self._setup(sm, name, max_size, owner, read_only)
 
-    def _setup(self, sm, name, max_size, owner):
+    def _setup(self, sm, name, max_size, owner, read_only=False):
         self._sm = sm
         self._name = name
         self._max_size = max_size
+        self._read_only = read_only
         self._closed = False
         self._owner = owner
         self._finalizer = weakref.finalize(
@@ -1263,13 +1285,14 @@ class ObjectMap:
             pass
 
     def __getstate__(self):
-        return (self._name, self._max_size)
+        return (self._name, self._max_size, self._read_only)
 
     def __setstate__(self, state):
-        name, max_size = state
+        name, max_size, read_only = state
         if not SharedMap.is_valid(name):
             raise ShareException('ObjectMap', 'map no longer exists', name)
-        self._setup(SharedMap(name), name, max_size, owner=False)
+        self._setup(SharedMap(name, read_only=read_only), name, max_size,
+                    owner=False, read_only=read_only)
 
     def __repr__(self):
         return '<pyshr.ObjectMap %s>' % self._name
@@ -1278,6 +1301,11 @@ class ObjectMap:
     def name(self):
         ''' name of the underlying libshr map '''
         return self._name
+
+    @property
+    def read_only(self):
+        ''' True if this map was opened with read_only=True '''
+        return self._read_only
 
     def _map(self):
         if self._closed:
@@ -1405,8 +1433,8 @@ class ObjectMap:
     def destroy(self):
         ''' remove the map from the system now, from any process '''
         sm = self._map()
+        sm.destroy()            # if refused (read-only), the map stays open
         self._closed = True
-        sm.destroy()
         if self._owner:
             resource_tracker.unregister('/' + self._name, 'shared_memory')
         self._finalizer.detach()
@@ -1416,6 +1444,332 @@ class ObjectMap:
 
     def __exit__(self, *exc):
         self.close()
+
+
+class SLFull():
+    ''' what an add or put does when a SharedSkiplist is at its size limit '''
+    FAIL_WHEN_FULL = 0      # fail with ShareException
+    EVICT_LOW = 1           # evict the smallest key
+    EVICT_HIGH = 2          # evict the largest key
+
+    @staticmethod
+    def is_valid(mode):
+        return isinstance(mode, int) and SLFull.FAIL_WHEN_FULL <= mode <= SLFull.EVICT_HIGH
+
+
+SkipItem = namedtuple('SkipItem', ['key', 'value', 'token'])
+SkipItem.__doc__ = ''' an entry of a SharedSkiplist
+
+    key   - the key as bytes
+    value - the value as bytes; None when only keys were asked for
+    token - state token of the value: a later put gives a different one
+'''
+
+
+class SharedSkiplist:
+    ''' ordered key/value map in POSIX shared memory, using libshr's
+        shared_skiplist; also usable as a priority queue (pop_low, pop_high)
+
+        Keys are str (stored as UTF-8) or bytes-like, ordered as their bytes
+        compare, a shorter key before a longer one that starts with it.
+        Integer keys order numerically when stored big-endian, for example
+        n.to_bytes(8, 'big'). Keys always come back as bytes (unlike
+        SharedMap.keys(), which decodes UTF-8), so one walk never mixes str
+        and bytes. Values are bytes-like and come back as bytes.
+
+        Several processes and threads may use one skiplist at once; all
+        operations are lock-free. Iteration holds nothing between keys: a
+        key present for the whole walk is returned, in order, with a value
+        it had during the walk; a key added or removed meanwhile may or may
+        not be.
+    '''
+
+    @staticmethod
+    def is_valid(name):
+        ''' checks that name is an existing skiplist '''
+        if name is None or not isinstance(name, str):
+            raise ShareException('is_valid', ShareError.text[lib.SH_ERR_ARG])
+        return lib.shr_sl_is_valid(name.encode(encoding = 'utf-8'))
+
+    def __init__(self, name, max_size=0, when_full=SLFull.FAIL_WHEN_FULL, *,
+                 read_only=False):
+        ''' open skiplist name if it exists and max_size is 0, otherwise
+            create it
+            name - string name of skiplist
+            max_size - memory limit in bytes, a multiple of 4096; 0 means no
+                       limit
+            when_full - SLFull: at the limit, fail, or evict the smallest or
+                        largest key (an add or put of a key that would itself
+                        be evicted first raises ShareException)
+            read_only - open an existing skiplist (never create one) so that
+                        calls that change it raise ShareException; advisory,
+                        guarding against mistakes rather than other processes
+        '''
+        if name is None or not isinstance(name, str):
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], name)
+        if not isinstance(max_size, int) or max_size < 0:
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], max_size)
+        if not SLFull.is_valid(when_full):
+            raise ShareException('constructor',
+                                 ShareError.text[lib.SH_ERR_ARG], when_full)
+        if read_only and max_size:
+            raise ShareException('constructor',
+                                 'read_only opens an existing skiplist: no max_size')
+
+        self._local = threading.local()
+        name = name.encode(encoding = 'utf-8')
+        self.psl = ffi.new("shr_sl_s *[1]")
+        if read_only:
+            status = lib.shr_sl_open_mode(self.psl, name, lib.SL_READ_ONLY)
+            op = 'open'
+        elif lib.shr_sl_is_valid(name) and max_size == 0:
+            status = lib.shr_sl_open(self.psl, name)
+            op = 'open'
+        else:
+            status = lib.shr_sl_create(self.psl, name, max_size, when_full)
+            op = 'create'
+        if status:
+            raise ShareException(op, ShareError.text[status])
+
+    @property
+    def _recv(self):
+        ''' receive buffer for the calling thread '''
+        rb = getattr(self._local, 'rb', None)
+        if rb is None:
+            rb = self._local.rb = _RecvBuffer()
+        return rb
+
+    def _handle(self):
+        ''' skiplist pointer, raises if it was closed or destroyed '''
+        handle = self.psl[0]
+        if handle == ffi.NULL:
+            raise ShareException('skiplist', 'skiplist is closed')
+        return handle
+
+    def _release(self):
+        self.psl[0] = ffi.NULL
+        rb = getattr(self._local, 'rb', None)
+        if rb is not None:
+            rb.free()
+
+    @property
+    def read_only(self):
+        ''' True if this handle was opened with read_only=True '''
+        return bool(lib.shr_sl_is_read_only(self._handle()))
+
+    @property
+    def when_full(self):
+        ''' SLFull value: what an add or put does at the size limit '''
+        return int(lib.shr_sl_when_full(self._handle()))
+
+    def destroy(self):
+        ''' remove skiplist from the system '''
+        if self.psl[0] == ffi.NULL:
+            raise ShareException('destroy', ShareError.text[lib.SH_ERR_ARG])
+        status = lib.shr_sl_destroy(self.psl)
+        if status:
+            raise ShareException('destroy', ShareError.text[status])
+        self._release()
+
+    def close(self):
+        ''' close skiplist instance, preserves skiplist '''
+        if self.psl[0] == ffi.NULL:
+            raise ShareException('close', ShareError.text[lib.SH_ERR_ARG])
+        status = lib.shr_sl_close(self.psl)
+        if status:
+            raise ShareException('close', ShareError.text[status])
+        self._release()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        if self.psl[0] != ffi.NULL:
+            self.close()
+
+    @staticmethod
+    def _value(op, value):
+        if not isinstance(value, (bytes, bytearray, memoryview)):
+            raise ShareException(op, 'incompatible data type', value)
+        value = bytes(value)
+        if not value:
+            raise ShareException(op, ShareError.text[lib.SH_ERR_ARG], value)
+        return value
+
+    @staticmethod
+    def _check(op, status):
+        if status == lib.SH_ERR_LIMIT:
+            raise ShareException(op, 'skiplist is full and the key would be '
+                                 'evicted before any present')
+        if status:
+            raise ShareException(op, ShareError.text[status])
+
+    @staticmethod
+    def _skip_item(item, key=None):
+        ''' SkipItem from an sl_item_s; key is used if the item has none '''
+        if item.key != ffi.NULL:
+            key = bytes(ffi.buffer(item.key, item.klength))
+        value = None
+        if item.value != ffi.NULL:
+            value = bytes(ffi.buffer(item.value, item.vlength))
+        return SkipItem(key, value, int(item.token))
+
+    def add(self, key, value):
+        ''' add key only if it is not present
+            raises ShareConflict (with current None) if it is
+        '''
+        k = SharedMap._key('add', key)
+        v = self._value('add', value)
+        status = lib.shr_sl_add(self._handle(), k, len(k), v, len(v))
+        if status == lib.SH_ERR_CONFLICT:
+            raise ShareConflict('add', None)
+        self._check('add', status)
+
+    def put(self, key, value):
+        ''' add or replace the value of key
+            returns SkipItem of the value replaced, or None if key was new
+        '''
+        k = SharedMap._key('put', key)
+        v = self._value('put', value)
+        rb = self._recv
+        item = lib.shr_sl_put(self._handle(), k, len(k), v, len(v),
+                              rb.buff, rb.size)
+        self._check('put', item.status)
+        return None if item.value == ffi.NULL else self._skip_item(item, k)
+
+    def _lookup(self, op, item, key=None):
+        ''' SkipItem, or None for no match or no next key '''
+        if item.status in (lib.SH_ERR_NO_MATCH, lib.SH_ERR_EMPTY):
+            return None
+        self._check(op, item.status)
+        return self._skip_item(item, key)
+
+    def get(self, key, default=None):
+        ''' SkipItem holding the value of key, or default if it is absent '''
+        k = SharedMap._key('get', key)
+        rb = self._recv
+        item = self._lookup('get', lib.shr_sl_get(
+            self._handle(), k, len(k), rb.buff, rb.size), k)
+        return default if item is None else item
+
+    def remove(self, key):
+        ''' remove key, returns SkipItem of its value or None if absent '''
+        k = SharedMap._key('remove', key)
+        rb = self._recv
+        return self._lookup('remove', lib.shr_sl_remove(
+            self._handle(), k, len(k), rb.buff, rb.size), k)
+
+    def next(self, key=None, inclusive=False, keys_only=False):
+        ''' SkipItem of the first key after key (the first key of all if key
+            is None), or None if there is none
+            inclusive - return key itself if it is present
+            keys_only - do not copy the value: SkipItem.value is None
+        '''
+        if key is None:
+            k, klen = ffi.NULL, 0
+        else:
+            k = SharedMap._key('next', key)
+            klen = len(k)
+        flags = ((lib.SL_INCLUSIVE if inclusive else 0) |
+                 (lib.SL_KEYS_ONLY if keys_only else 0))
+        rb = self._recv
+        return self._lookup('next', lib.shr_sl_next(
+            self._handle(), k, klen, flags, rb.buff, rb.size))
+
+    def _pop(self, end):
+        rb = self._recv
+        return self._lookup('pop', lib.shr_sl_pop(
+            self._handle(), end, rb.buff, rb.size))
+
+    def pop_low(self):
+        ''' remove and return the SkipItem of the smallest key, or None if
+            the skiplist is empty
+        '''
+        return self._pop(lib.SL_LOW)
+
+    def pop_high(self):
+        ''' remove and return the SkipItem of the largest key, or None if
+            the skiplist is empty
+        '''
+        return self._pop(lib.SL_HIGH)
+
+    def count(self):
+        ''' number of keys in skiplist '''
+        n = lib.shr_sl_count(self._handle())
+        if n < 0:
+            raise ShareException('count', 'count failed')
+        return int(n)
+
+    # ordered iteration, start included and stop excluded as for range()
+
+    def walk(self, start=None, stop=None, keys_only=False):
+        ''' iterator of SkipItem in increasing key order, from start
+            (included) to stop (excluded); None means from the first key or
+            to the end
+        '''
+        stop = None if stop is None else SharedMap._key('walk', stop)
+        item = self.next(start, inclusive=True, keys_only=keys_only)
+        while item is not None:
+            if stop is not None and item.key >= stop:
+                return
+            yield item
+            item = self.next(item.key, keys_only=keys_only)
+
+    def keys(self, start=None, stop=None):
+        ''' iterator of keys, as bytes, in order from start (included) to
+            stop (excluded)
+        '''
+        for item in self.walk(start, stop, keys_only=True):
+            yield item.key
+
+    def items(self, start=None, stop=None):
+        ''' iterator of (key, value) pairs of bytes in key order '''
+        for item in self.walk(start, stop):
+            yield item.key, item.value
+
+    def values(self, start=None, stop=None):
+        ''' iterator of values in key order '''
+        for item in self.walk(start, stop):
+            yield item.value
+
+    # dict-style access
+
+    def __len__(self):
+        return self.count()
+
+    def __iter__(self):
+        return self.keys()
+
+    def __contains__(self, key):
+        k = SharedMap._key('contains', key)
+        item = self.next(k, inclusive=True, keys_only=True)
+        return item is not None and item.key == k
+
+    def __getitem__(self, key):
+        item = self.get(key)
+        if item is None:
+            raise KeyError(key)
+        return item.value
+
+    def __setitem__(self, key, value):
+        self.put(key, value)
+
+    def __delitem__(self, key):
+        if self.remove(key) is None:
+            raise KeyError(key)
+
+    def pop(self, key, default=_MISSING):
+        ''' remove key and return its value, or default if absent
+            raises KeyError if key is absent and no default is given
+        '''
+        item = self.remove(key)
+        if item is None:
+            if default is _MISSING:
+                raise KeyError(key)
+            return default
+        return item.value
 
 
 # longest single blocking call into libshr, so that signals such as

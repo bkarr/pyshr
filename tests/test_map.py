@@ -326,6 +326,40 @@ class SharedMapTest(unittest.TestCase):
                 t.join()
         self.assertEqual(errors, [])
 
+    def test_read_only(self):
+        self.m['a'] = 1
+        self.m.putv('parts', [1, 'two'])
+        with self.assertRaises(ShareException):
+            SharedMap('pyshr_test_map_absent', read_only=True)
+        self.assertFalse(shm_exists('pyshr_test_map_absent'))
+        with self.assertRaises(ShareException):
+            SharedMap(self.name, 4096, read_only=True)
+        self.assertFalse(self.m.read_only)
+        ro = SharedMap(self.name, read_only=True)
+        self.assertTrue(ro.read_only)
+        token = ro.get('a').token
+        refused = [lambda: ro.add('b', 2), lambda: ro.addv('b', [2]),
+                   lambda: ro.put('a', 2), lambda: ro.putv('a', [2]),
+                   lambda: ro.update('a', 2, token),
+                   lambda: ro.updatev('a', [2], token),
+                   lambda: ro.remove('a'), lambda: ro.delete('a', token),
+                   lambda: ro.__setitem__('a', 2),
+                   lambda: ro.__delitem__('a'), lambda: ro.pop('a'),
+                   lambda: ro.setdefault('new', 1), lambda: ro.incr('a'),
+                   lambda: ro.put_many({'x': 1}), ro.destroy]
+        for call in refused:
+            with self.assertRaises(ShareException):
+                call()
+        self.assertEqual(ro['a'], 1)
+        self.assertEqual(ro.get_attr('parts').fields[1][1], 3)
+        self.assertEqual(ro.get_select('parts', 1).value, b'two')
+        self.m['b'] = 2
+        self.assertEqual(dict(ro), {'a': 1, 'parts': [1, 'two'], 'b': 2})
+        self.assertIn('b', ro)
+        self.assertEqual(len(ro), 3)
+        ro.close()
+        self.assertEqual(self.m['a'], 1)
+
     def test_iterate_closed_map(self):
         self.m['a'] = 1
         it = self.m.keys()
@@ -569,6 +603,37 @@ class ObjectMapTest(unittest.TestCase):
             list(om.items())
         del om, it
         gc.collect()
+
+    def test_read_only(self):
+        with self.assertRaises(ShareException):
+            ObjectMap(read_only=True)
+        name = 'pyshr_test_objmap_%s' % uuid.uuid4().hex
+        with self.assertRaises(ShareException):
+            ObjectMap(name=name, read_only=True)
+        self.assertFalse(shm_exists(name))
+        with ObjectMap(name=name) as rw:
+            rw['k'] = [1]
+            ro = ObjectMap(name=name, read_only=True)
+            self.assertTrue(ro.read_only)
+            self.assertFalse(rw.read_only)
+            for call in (lambda: ro.__setitem__('k', 2),
+                         lambda: ro.__delitem__('k'), lambda: ro.pop('k'),
+                         lambda: ro.setdefault('n', 1), lambda: ro.incr('n'),
+                         lambda: ro.append('k', 2), lambda: ro.update(k=2),
+                         ro.destroy):
+                with self.assertRaises(ShareException):
+                    call()
+            rw['k2'] = {'v': 2}
+            self.assertEqual(dict(ro), {'k': [1], 'k2': {'v': 2}})
+            again = pickle.loads(pickle.dumps(ro))
+            self.assertTrue(again.read_only)
+            with self.assertRaises(ShareException):
+                again['x'] = 1
+            self.assertEqual(again['k'], [1])
+            again.close()
+            ro.close()
+            rw.destroy()
+        self.assertFalse(shm_exists(name))
 
     def test_iteration_of_foreign_value(self):
         with ObjectMap() as om:
