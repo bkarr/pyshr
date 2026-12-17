@@ -416,6 +416,40 @@ during it; a key added or removed meanwhile may or may not be. `scan()` may
 return a key twice if the map grows while it runs; `keys()`, `items()` and
 `values()` drop the repeats, keeping a set of the keys seen so far.
 
+### Change notification
+
+`watch()` follows a map as it changes: it returns each entry added or replaced,
+then sleeps until something else changes, for as long as you iterate.
+
+```python
+import threading
+from pyshr import SharedMap
+
+stop = threading.Event()
+m = SharedMap('settings', read_only=True)   # a watcher needs no write access
+for key, item in m.watch(stop=stop):
+    print(key, item.value)                  # b'mode' ['fast'] ...
+```
+
+| Method | Description |
+|---|---|
+| `watch(prefix=None, after_token=None, timeout=None, stop=None, keys_only=False)` | `(key, MapItem)` for every add or replace, as `scan()` returns them, waiting when there are none. Ends after `timeout` seconds with no change, or when `stop` is set |
+| `wait(seen, timeout=None, stop=None)` | Sleep until `changes()` differs from `seen`. `True` if it did, `False` on timeout or `stop` |
+| `changes()` | Count of changes: every add, put, update, delete, remove, eviction and `wake()`. It wraps, so compare it only for equality |
+| `mark()` | A token below every entry not yet written, for building your own feed from `changes()`, `mark()`, `scan(after_token=...)` and `wait()` |
+| `wake()` | Count a change without making one, so every `wait()` and `watch()` on the map, in any process, returns at once |
+
+`after_token=None` starts from now, `0` first returns every entry already
+present, and a token resumes after it. `stop` is anything with `is_set()`, such
+as a `threading.Event` or `multiprocessing.Event`. It is checked every 0.1 s, so
+set it and call `wake()` to end a watch at once. Waits run in 0.1 s slices so
+Ctrl-C interrupts them.
+
+A watch misses no add or replace. It may return a key more than once, and a key
+written twice between looks comes back once with its latest value: compare
+`MapItem.token` to tell versions apart. Removed keys wake a watch but are not
+returned, since there is no entry left to return.
+
 ### Conveniences
 
 | Method | Description |
@@ -466,6 +500,8 @@ if __name__ == '__main__':
 | `ObjectMap(name=name, read_only=True)` | Open the existing named map `name` read-only, as for `SharedMap`. A read-only `ObjectMap` passed to another process stays read-only |
 | `m[key]`, `m[key] = v`, `del m[key]`, `key in m`, `len(m)` | As for `dict` |
 | `keys(prefix=None)`, `items(prefix=None)`, `values(prefix=None)`, `for k in m` | As for `SharedMap`, with values unpickled |
+| `watch(prefix=None, after_token=None, timeout=None, stop=None)` | `(key, value)` for every add or replace, waiting when there are none, as for `SharedMap.watch()`, with keys as `keys()` returns them and values unpickled. `close()` from another thread ends it with `ValueError` |
+| `wake()` | Make every `watch()` on the map, in any process, return at once |
 | `get(key, default=None)`, `pop(key[, default])`, `setdefault(key, default=None)`, `update(other=(), **kwargs)` | As for `dict`. `setdefault` is atomic |
 | `modify(key, fn[, default])`, `incr(key, n=1, default=0)` | Atomic read-modify-write, as for `SharedMap` |
 | `append(key, item)` | Atomically append `item` to the list at `key` and return the new list. An absent key gets `[item]` |

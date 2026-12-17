@@ -710,6 +710,14 @@ class SharedQueue:
 _MISSING = object()
 
 
+class _Stop:
+    ''' an is_set() that calls fn, for the stop argument of SharedMap.wait() '''
+    __slots__ = ('is_set',)
+
+    def __init__(self, fn):
+        self.is_set = fn
+
+
 def _plain(parts):
     ''' a single part as itself, several as a list '''
     return parts[0] if len(parts) == 1 else parts
@@ -1097,6 +1105,88 @@ class SharedMap:
             else:
                 yield key, self._item(item)
 
+    # change notification
+
+    def changes(self):
+        ''' count of changes made to the map: every add, put, update, delete,
+            remove and eviction, and every wake(); it wraps, so compare it
+            only for equality
+        '''
+        return int(lib.shr_map_changes(self._handle()))
+
+    def mark(self):
+        ''' a token below every entry not yet published: a scan with
+            after_token set to a mark taken before the previous scan misses
+            no add or replace (see watch())
+        '''
+        return int(lib.shr_map_mark(self._handle()))
+
+    def wait(self, seen, timeout=None, stop=None):
+        ''' wait until changes() differs from seen
+            timeout - seconds to wait at most, None for no limit
+            stop - an object with is_set(), such as a threading.Event or
+                   multiprocessing.Event, that ends the wait when set
+            returns True if the count changed, False on timeout or stop
+        '''
+        if timeout is not None and timeout < 0:
+            raise ShareException('wait', ShareError.text[lib.SH_ERR_ARG],
+                                 timeout)
+        deadline = None if timeout is None else _monotonic() + timeout
+        while True:
+            if stop is not None and stop.is_set():
+                return False
+            wait = _POLL_INTERVAL
+            if deadline is not None:
+                wait = min(wait, max(deadline - _monotonic(), 0))
+            # libshr's wait is not ended by signals, so wait in short slices
+            status = lib.shr_map_wait(self._handle(), seen, _timespec(wait))
+            if status == lib.SH_OK:
+                return True
+            if status != lib.SH_ERR_EMPTY:
+                raise ShareException('wait', ShareError.text[status])
+            if deadline is not None and _monotonic() >= deadline:
+                return False
+
+    def wake(self):
+        ''' count a change without making one, so every wait() and watch()
+            on the map, in any process, returns at once
+        '''
+        status = lib.shr_map_wake(self._handle())
+        if status:
+            raise ShareException('wake', ShareError.text[status])
+
+    def watch(self, prefix=None, after_token=None, timeout=None, stop=None,
+              keys_only=False):
+        ''' iterator of (key, MapItem) for each entry added or replaced, as
+            scan() returns them, waiting for more when there are none
+
+            prefix - only keys beginning with this
+            after_token - None to start from now; 0 to return every entry
+                          present first; or a token to resume after
+            timeout - seconds with no change after which the iterator ends,
+                      None to wait without limit
+            stop - an object with is_set(), such as a threading.Event, that
+                   ends the iterator when set; set it and call wake() to end
+                   it at once instead of within 0.1 s
+            keys_only - do not copy values, as for scan()
+
+            No add or replace is missed, but a key may be returned more than
+            once, and a key changed twice between looks is returned once with
+            its latest value; compare tokens to tell. Removals are not
+            reported (they wake the watch, but there is nothing to return).
+        '''
+        last = self.mark() if after_token is None else after_token
+        while True:
+            seen = self.changes()
+            mark = self.mark()
+            for key, item in self.scan(prefix, last, keys_only):
+                yield key, item
+            last = mark
+            if not self.wait(seen, timeout, stop):
+                return
+            if stop is not None and stop.is_set():
+                return
+
     @staticmethod
     def _key_out(key):
         ''' a scanned key as str if it is valid UTF-8, otherwise bytes '''
@@ -1391,6 +1481,37 @@ class ObjectMap:
         ''' iterator of the values '''
         for _, value in self.items(prefix):
             yield value
+
+    def watch(self, prefix=None, after_token=None, timeout=None, stop=None):
+        ''' iterator of (key, value) for each entry added or replaced,
+            waiting for more when there are none, as SharedMap.watch() but
+            with keys as keys() returns them and values unpickled
+
+            after_token - None to start from now, 0 to return every entry
+                          present first
+            timeout - seconds with no change after which the iterator ends
+            stop - an object with is_set() that ends the iterator when set;
+                   call wake() as well to end it at once
+
+            A key may be returned more than once, and removals are not
+            reported. Closing the map from another thread ends the
+            iterator with ValueError.
+        '''
+        sm = self._map()
+        # the owner's close() leaves the underlying map open, so a close
+        # must end the wait as a stop does
+        ended = _Stop(lambda: self._closed or
+                      (stop is not None and stop.is_set()))
+        for key, item in sm.watch(prefix, after_token, timeout, ended):
+            self._map()
+            yield SharedMap._key_out(key), self._decode(item)
+        self._map()
+
+    def wake(self):
+        ''' make every watch() and wait() on the map, in any process, return
+            at once, as SharedMap.wake()
+        '''
+        self._map().wake()
 
     def __iter__(self):
         return self.keys()
