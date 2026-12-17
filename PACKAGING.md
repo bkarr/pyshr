@@ -4,7 +4,8 @@ This document records why pyshr stays on cffi and how to publish it on PyPI so t
 works with no compiler and no separate libshr install.
 
 **Status:** the analysis and decision are done. The wheel build is a plan and has not been built yet.
-The code and config in this document are a starting point that still needs testing.
+The code and config in this document are a starting point that still needs testing. The static link in Step 2
+has been tried locally against libshr v0.19.0 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
 
 ---
 
@@ -23,7 +24,7 @@ ctypes **can** do everything pyshr needs. This was checked with a prototype agai
 |---|---|
 | Struct layout | Compiled against `shared_q.h`: `sq_vec_s` is 24 bytes (`len` at offset 8), `sq_item_s` is 64 bytes (`vector` at offset 56), `time_t` is 8 bytes. ctypes `Structure` definitions, including the x86_64 `_zeroes_` pad, gave the same numbers. |
 | Struct returned by value | `shr_q_remove*` returns the 64-byte `sq_item_s` by value. ctypes handles this through libffi: an add followed by a remove returned the data, and removing from an empty queue returned `SH_ERR_EMPTY`. |
-| libatomic | The installed `libshr.so` has an unresolved `__atomic_compare_exchange_16` and no `NEEDED` entry for libatomic. ctypes would have to load `libatomic.so.1` with `RTLD_GLOBAL` before loading libshr. (The cffi build gets around this because it links `-latomic` itself. libshr's current `lib/Makefile` now records `-latomic` in `libshr.so`, but older installed builds don't have it.) |
+| libatomic | The installed `libshr.so` has an unresolved `__atomic_compare_exchange_16` and no `NEEDED` entry for libatomic. ctypes would have to load `libatomic.so.1` with `RTLD_GLOBAL` before loading libshr. (The cffi build gets around this because it links `-latomic` itself. Since v0.19.0, libshr's `lib/Makefile` records `-latomic` in `libshr.so`, but older installed builds don't have it.) |
 | GIL | `ctypes.CDLL` releases the GIL during calls, as cffi does, so blocking `*_wait` calls and the 0.1 s polling loop in `Queue` would behave the same. |
 | Size of the rewrite | About 120 `ffi`/`lib` uses in `pyshr.py`, all mechanical (`ffi.new` → ctypes instances and `byref`, `ffi.cast`/`ffi.buffer` → `cast`/`string_at`, enum values → Python constants). Roughly 1–2 days including tests. |
 
@@ -90,11 +91,16 @@ What the user ends up with:
 
 ### 2.1 Prerequisites checked
 
-- `/usr/lib/libshr.a` contains `shared.o`, `shared_int.o` and `shared_q.o`. Outside the debug sections they have no
-  absolute 32-bit relocations: they're **built with `-fPIC`**, so they can be linked into a Python extension.
-  `src/Makefile` uses `-fPIC` in `CFLAGS`, so libshr built from source in CI will be too.
+Checked on x86_64 against libshr v0.19.0, built with `make` from the tag:
+
+- `lib/libshr.a` contains `shared_q.o`, `shared_map.o`, `shared.o` and `shared_int.o`. Outside the debug sections
+  they have no absolute 32-bit relocations: they're **built with `-fPIC`**, so they can be linked into a Python
+  extension. `src/Makefile` uses `-fPIC` in `CFLAGS`, so libshr built from source in CI will be too.
 - A static `libatomic.a` exists in the local GCC (`/usr/lib/gcc/x86_64-linux-gnu/13/libatomic.a`). Whether the
-  manylinux image's GCC toolset has one is **not yet checked** (see 2.4).
+  manylinux image's GCC toolset has one is **not yet checked** (see section 5).
+- The static link in Step 2 works: `_pyshr.so` built that way has `libc.so.6` as its only `NEEDED` entry (no
+  libshr, no libatomic), exports no `shr_*` symbols, and passes the full test suite, queue and map, with no
+  libshr on the library path.
 
 ---
 
@@ -130,24 +136,29 @@ For the long description, add `long_description=open("README.md").read()` and
 
 ### Step 2: Let `pyshr_build.py` link libshr statically
 
-Keep the current behavior (dynamic `-lshr`) as the default for source builds. Switch to static linking when
-environment variables point at a libshr build tree:
+Keep the current behavior (dynamic `-lshr`) as the default for source builds. `pyshr_build.py` already reads
+`PYSHR_LIBSHR_INCLUDE` and `PYSHR_LIBSHR_LIBDIR` to build against a libshr that is not installed. Add
+`PYSHR_LIBSHR_STATIC` to link a `libshr.a` into the extension instead:
 
 ```python
 import os
 
 SOURCE = """
+    #include <shared.h>
     #include <shared_q.h>
+    #include <shared_map.h>
     #include <time.h>
     #include <stdlib.h>
 """
 
-static_lib = os.environ.get("PYSHR_LIBSHR_STATIC")     # e.g. /tmp/libshr/lib/libshr.a
 include_dir = os.environ.get("PYSHR_LIBSHR_INCLUDE")   # e.g. /tmp/libshr/include
+lib_dir = os.environ.get("PYSHR_LIBSHR_LIBDIR")        # dynamic builds only
+static_lib = os.environ.get("PYSHR_LIBSHR_STATIC")     # e.g. /tmp/libshr/lib/libshr.a
+include_dirs = [include_dir] if include_dir else []
 
 if static_lib:
     ffi.set_source("_pyshr", SOURCE,
-        include_dirs=[include_dir] if include_dir else [],
+        include_dirs=include_dirs,
         extra_objects=[static_lib],
         libraries=["rt", "pthread"],     # manylinux_2_28 has glibc 2.28: pthread is still a separate library
         extra_link_args=[
@@ -156,7 +167,12 @@ if static_lib:
         ],
     )
 else:
-    ffi.set_source("_pyshr", SOURCE, libraries=["shr", "rt", "atomic"])
+    ffi.set_source("_pyshr", SOURCE,
+        libraries=["shr", "rt", "atomic"],
+        include_dirs=include_dirs,
+        library_dirs=[lib_dir] if lib_dir else [],
+        runtime_library_dirs=[lib_dir] if lib_dir else [],
+    )
 ```
 
 Notes:
@@ -166,8 +182,9 @@ Notes:
   libraries need.
 - `--exclude-libs,ALL` hides the bundled libshr symbols. Python loads extensions with `RTLD_LOCAL` anyway, but this
   also stops them from interposing on a system `libshr.so` that the same process might load.
-- The `sq_vec_s` platform detection (`platform.machine()`) stays as it is. In API mode, cffi compares that cdef with
-  the real header when it compiles the extension, so a mismatch is a build error.
+- The `sh_vec_s` platform detection (`platform.machine()`) stays as it is. In API mode, cffi compares the cdef
+  with the real headers when it compiles the extension, so a mismatch is a build error (or, for a struct
+  such as `sm_item_s`, an error on first use).
 
 ### Step 3: Script to build libshr in CI (`ci/build_libshr.sh`)
 
@@ -177,8 +194,8 @@ change the bundled library:
 ```bash
 #!/bin/bash
 set -euo pipefail
-LIBSHR_TAG="v0.18.3"
-LIBSHR_COMMIT="518840c9a03696389544c250b06b62f5cbf1ed58"   # commit that v0.18.3 points to
+LIBSHR_TAG="v0.19.0"
+LIBSHR_COMMIT="be1eca74a3b8858b4d8346a75c95ba97e7ab6bc7"   # commit that v0.19.0 points to
 git clone --branch "$LIBSHR_TAG" --depth 1 https://github.com/bkarr/libshr.git /tmp/libshr
 cd /tmp/libshr
 test "$(git rev-parse HEAD)" = "$LIBSHR_COMMIT"
@@ -187,7 +204,7 @@ make -C src all64     # compiles with -fPIC -O3 and arch flags (-mcx16 on x86_64
 make -C lib all64     # produces lib/libshr.a (and libshr.so, unused)
 ```
 
-Only `src` and `lib` are built. The harness and `sharedq` tools aren't needed. Don't use `make install`,
+Only `src` and `lib` are built. The harnesses and the `sharedq` and `sharedmap` tools aren't needed. Don't use `make install`,
 which copies into `/usr/lib`. Within the manylinux image, `/usr/lib` isn't always on the 64-bit linker search
 path, and the environment variables above make installing unnecessary.
 
@@ -285,7 +302,7 @@ approval.
 ```bash
 docker run --rm -it python:3.12-slim bash -c \
   "pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ pyshr && \
-   python -c 'import pyshr; q = pyshr.Queue(); q.put(1); print(q.get())'"
+   python -c 'import pyshr; q = pyshr.Queue(); q.put(1); print(q.get()); m = pyshr.ObjectMap(); m[\"k\"] = 2; print(dict(m))'"
 ```
 
 `--extra-index-url` is needed because cffi comes from the real PyPI. `python:3.12-slim` has no compiler and no
@@ -307,7 +324,7 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
 
 ### Step 7: Update the docs
 
-- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.18.3 is bundled, and keep the
+- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.19.0 is bundled, and keep the
   build-from-source instructions for other platforms.
 - CLAUDE.md "Building and Installation": add the static-link environment variables and the cibuildwheel command.
 - Mark `IMPROVEMENT_PLAN.md` §4.2 "Add automatic PyPI publishing on tag" done once Step 5 works.
@@ -329,13 +346,20 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
 ## 5. Caveats and open questions
 
 - **Shared-memory compatibility between libshr versions.** A wheel freezes one libshr version. Every process
-  attached to a queue must agree on its layout in shared memory. If a C program uses the system `libshr.so` and
-  Python uses the bundled copy, their versions must be compatible. **Open question:** which libshr versions share
-  the same queue format? Document the answer in the README next to the bundled version.
-- **Bundled libshr version: v0.18.3 (decided).** The current pyshr bindings are compatible with it: the 0.18.3
-  `include/shared_q.h` is identical to the 0.17.x header that pyshr's cdef was written against.
-  `__libshr_version__ = 0.17.3` stays as the minimum for source builds. Wheels bundle v0.18.3 (tag commit
-  `518840c9a03696389544c250b06b62f5cbf1ed58`).
+  attached to a queue or map must agree on its layout in shared memory. If a C program uses the system
+  `libshr.so` and Python uses the bundled copy, their versions must be compatible. libshr stamps each object with
+  a layout version and refuses to open one with a different version (`is_valid` is false and open fails), so a
+  mismatch fails cleanly rather than corrupting data. The queue layout version is 3 in every release from
+  v0.17.4 to v0.19.0. Maps first appear in v0.19.0, at layout version 4; maps created by earlier builds of
+  libshr's `future` branch have older versions and won't open. **Still open:** whether queues are interchangeable
+  in practice between 0.18.x and 0.19.0 programs, which the matching version number suggests but which hasn't
+  been tested. Document the answer in the README next to the bundled version.
+- **Bundled libshr version: v0.19.0 (decided).** pyshr 0.5.0 needs it: `SharedMap`/`ObjectMap` use
+  `shared_map.h`, and the bindings use 0.19's shared types (`sh_vec_s`, the `repr` argument, the renamed
+  `sh_type_e` values, `sm_item_s` with `key`/`klength`), so pyshr no longer builds against 0.18.x.
+  `__libshr_version__ = 0.19.0` is the minimum for source builds. Wheels bundle v0.19.0 (tag commit
+  `be1eca74a3b8858b4d8346a75c95ba97e7ab6bc7`). This replaces the earlier decision to bundle v0.18.3, made when
+  pyshr was queue only.
 - **x86_64 CPU baseline.** libshr builds with `-mcx16`. GCC still sends 16-byte CAS through libatomic, which picks
   `cmpxchg16b` at runtime. Practically every x86_64 CPU since about 2006 has it, but very early x86_64 CPUs don't.
   This is acceptable; note it in the README.
