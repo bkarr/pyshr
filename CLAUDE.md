@@ -159,7 +159,7 @@ Requires libshr 0.19.0.
 
 1. **`SharedMap`** - Wrapper for libshr's `shared_map`: add/put/update/get/get_attr/get_select/remove/delete with state tokens and `ShareConflict`, `dict`-style access, `modify`/`incr`/`append`, and iteration (`keys`/`items`/`values`/`scan`)
 2. **`ObjectMap`** - `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership and cleanup, and iteration
-3. **libshr 0.19 types** - `sh_vec_s`, `repr` argument to `addv*` (default `SHType.TUPLE_T`), `SHType` renames (`VECTOR_T`/`STRM_T` to `TUPLE_T`/`OBJ_T`, `UTF16_T` replaced by `DICT_T`, `STRUCT_T` dropped), `SH_ERR_BOUNDS`
+3. **libshr 0.19 types** - the cdef uses `sh_vec_s` and passes the new `repr` argument to libshr's `shr_q_addv*` (`SharedQueue.addv*` always passes `SH_TUPLE_T`; their Python signatures are unchanged), adds `SH_ERR_BOUNDS`, and `SHType` follows libshr's names: `TUPLE_T`/`OBJ_T` (with `VECTOR_T`/`STRM_T` kept as aliases), `DICT_T` replacing `UTF16_T`, and `STRUCT_T` removed
 4. **`with`** - `SharedQueue` and `SharedMap` are context managers
 5. **Build** - `PYSHR_LIBSHR_INCLUDE` / `PYSHR_LIBSHR_LIBDIR` point the build at a libshr that is not installed system-wide
 
