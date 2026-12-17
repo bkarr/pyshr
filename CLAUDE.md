@@ -8,12 +8,12 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 ## Branches
 
-- **master**: targets libshr 0.17.3 / 0.18.x (queue only)
-- **future**: targets libshr's `future` branch (0.19.0), which adds `shared_map` and changes shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. The future branch does not build against libshr 0.18.x or earlier
+- **master**: targets libshr 0.19.0 (released v0.5.0). libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **future**: merged into master for v0.5.0
 
 ## Dependencies
 
-- **libshr**: Version 0.19.0 or later, currently libshr's `future` branch (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.19.0 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 - **libatomic**: Required for 128-bit atomic operations on x86_64
@@ -25,7 +25,7 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 python setup.py install
 ```
 
-To build against a libshr that is not installed system-wide (for example a build of libshr's `future` branch), set `PYSHR_LIBSHR_INCLUDE` and `PYSHR_LIBSHR_LIBDIR` to its `include/` and `lib/` directories. `pyshr_build.py` adds them to the include and library paths, and records the lib directory as the extension's runtime library path:
+To build against a libshr that is not installed system-wide (for example a local build of libshr), set `PYSHR_LIBSHR_INCLUDE` and `PYSHR_LIBSHR_LIBDIR` to its `include/` and `lib/` directories. `pyshr_build.py` adds them to the include and library paths, and records the lib directory as the extension's runtime library path:
 
 ```bash
 PYSHR_LIBSHR_INCLUDE=~/libshr/include PYSHR_LIBSHR_LIBDIR=~/libshr/lib python setup.py build
@@ -128,7 +128,7 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.4.0)
+- `__version__`: pyshr package version (current: 0.5.0)
 - `__libshr_version__`: minimum required libshr version (current: 0.19.0)
 
 ## Platform Compatibility
@@ -152,6 +152,16 @@ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.5.0
+
+Requires libshr 0.19.0.
+
+1. **`SharedMap`** - Wrapper for libshr's `shared_map`: add/put/update/get/get_attr/get_select/remove/delete with state tokens and `ShareConflict`, `dict`-style access, `modify`/`incr`/`append`, and iteration (`keys`/`items`/`values`/`scan`)
+2. **`ObjectMap`** - `dict`-like map of pickled objects on `SharedMap`, with `Queue`'s ownership and cleanup, and iteration
+3. **libshr 0.19 types** - `sh_vec_s`, `repr` argument to `addv*` (default `SHType.TUPLE_T`), `SHType` renames (`VECTOR_T`/`STRM_T` to `TUPLE_T`/`OBJ_T`, `UTF16_T` replaced by `DICT_T`, `STRUCT_T` dropped), `SH_ERR_BOUNDS`
+4. **`with`** - `SharedQueue` and `SharedMap` are context managers
+5. **Build** - `PYSHR_LIBSHR_INCLUDE` / `PYSHR_LIBSHR_LIBDIR` point the build at a libshr that is not installed system-wide
 
 ## Changes in v0.4.0
 

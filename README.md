@@ -26,8 +26,7 @@ pyshr provides four parts:
 
 - Linux (libshr uses POSIX shared memory and semaphores)
 - Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
-- [libshr](https://github.com/bkarr/libshr) 0.19.0 or later (currently its
-  `future` branch), installed with `shared.h`, `shared_q.h` and `shared_map.h`
+- [libshr](https://github.com/bkarr/libshr) 0.19.0 or later, installed with `shared.h`, `shared_q.h` and `shared_map.h`
   on the include path and `libshr` on the library path
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
 - libatomic (part of GCC's runtime). libshr uses 128-bit compare-and-swap, which
@@ -372,8 +371,26 @@ value safely when other processes may write it too, `get()` it, then
 | `len(m)` | `count()` |
 
 A multi-part value with one part reads back from `m[key]` the same as a single
-value. There is no iteration (`keys()`, `items()`, `for k in m`): libshr cannot
-list the keys of a map.
+value.
+
+### Iteration
+
+| Method | Description |
+|---|---|
+| `keys(prefix=None)` / `for k in m` | Each key once, or each key beginning with `prefix` (`str` or bytes-like) |
+| `items(prefix=None)` | `(key, value)` pairs, with values as `m[key]` returns them. `dict(m)` also works |
+| `values(prefix=None)` | Values as `m[key]` returns them |
+| `scan(prefix=None, after_token=0, keys_only=False)` | `(key, MapItem)` for every entry, with the key as `bytes`. `after_token` limits it to entries written after that token. With `keys_only`, values are not copied and `MapItem.value` is `None` |
+
+Keys come back as `str` if they are valid UTF-8, otherwise as `bytes`; either
+form names the same entry. Order is arbitrary. These return iterators, not
+views, so `len(m.keys())` does not work: use `len(m)`.
+
+Iterating does not lock the map, so other processes and threads carry on
+writing. A key present for the whole iteration is returned, with a value it had
+during it; a key added or removed meanwhile may or may not be. `scan()` may
+return a key twice if the map grows while it runs; `keys()`, `items()` and
+`values()` drop the repeats, keeping a set of the keys seen so far.
 
 ### Conveniences
 
@@ -423,6 +440,7 @@ if __name__ == '__main__':
 | `ObjectMap(max_size=0)` | Create a private map owned by this process |
 | `ObjectMap(max_size=0, name=name)` | Open or create the named map `name`, which persists until `destroy()` |
 | `m[key]`, `m[key] = v`, `del m[key]`, `key in m`, `len(m)` | As for `dict` |
+| `keys(prefix=None)`, `items(prefix=None)`, `values(prefix=None)`, `for k in m` | As for `SharedMap`, with values unpickled |
 | `get(key, default=None)`, `pop(key[, default])`, `setdefault(key, default=None)`, `update(other=(), **kwargs)` | As for `dict`. `setdefault` is atomic |
 | `modify(key, fn[, default])`, `incr(key, n=1, default=0)` | Atomic read-modify-write, as for `SharedMap` |
 | `append(key, item)` | Atomically append `item` to the list at `key` and return the new list. An absent key gets `[item]` |
@@ -439,7 +457,7 @@ reopens it, so the owner must still be alive. A `with` block calls `close()`.
 Use after `close()` raises `ValueError`.
 
 Unpickling can run arbitrary code, so share an `ObjectMap` only with processes
-you trust, as for `multiprocessing.Queue`. There is no iteration over keys.
+you trust, as for `multiprocessing.Queue`.
 
 ## Running the tests
 
