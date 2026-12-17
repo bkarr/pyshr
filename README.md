@@ -507,6 +507,7 @@ if __name__ == '__main__':
 | Call | Description |
 |---|---|
 | `ObjectMap(max_size=0)` | Create a private map owned by this process |
+| `ObjectMap(max_size, when_full=SMFull.FAIL_WHEN_FULL)` | At the size limit, raise `ShareException` instead of evicting, as for `SharedMap`. Set when the map is created |
 | `ObjectMap(max_size=0, name=name)` | Open or create the named map `name`, which persists until `destroy()` |
 | `ObjectMap(name=name, read_only=True)` | Open the existing named map `name` read-only, as for `SharedMap`. A read-only `ObjectMap` passed to another process stays read-only |
 | `m[key]`, `m[key] = v`, `del m[key]`, `key in m`, `len(m)` | As for `dict` |
@@ -520,6 +521,7 @@ if __name__ == '__main__':
 | `destroy()` | Remove the map from the system now |
 | `name` | Name of the underlying map |
 | `read_only` | `True` if opened read-only |
+| `when_full` | The map's `SMFull` mode |
 
 Keys are `str` or bytes-like, as for `SharedMap`. A private map follows
 `Queue`'s lifecycle: the creating process owns it and destroys it when its

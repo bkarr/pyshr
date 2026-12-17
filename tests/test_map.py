@@ -197,16 +197,16 @@ class SharedMapTest(unittest.TestCase):
                     lim.put(key, b'x' * 100)
                     accepted.add(key)
                 except ShareException:
+                    # nothing was written since, so it is refused again
                     refused.append(key)
+                    with self.assertRaises(ShareException):
+                        lim.add(key, b'x' * 100)
+                    with self.assertRaises(ShareException):
+                        lim.setdefault(key, b'x' * 100)
+                    self.assertNotIn(key, lim)
                 self.assertEqual(len(lim), len(accepted))
             self.assertTrue(refused)
             self.assertEqual(set(lim.keys()), accepted)
-            last = refused[-1]
-            with self.assertRaises(ShareException):
-                lim.add(last, b'x' * 100)
-            with self.assertRaises(ShareException):
-                lim.setdefault(last, b'x' * 100)
-            self.assertNotIn(last, lim)
             kept = sorted(accepted)[0]
             lim.remove(kept)
             lim.put(kept, b'y' * 100)
@@ -841,6 +841,40 @@ class ObjectMapTest(unittest.TestCase):
             ro.close()
             rw.destroy()
         self.assertFalse(shm_exists(name))
+
+    def test_when_full(self):
+        with ObjectMap(64 * 1024) as om:
+            self.assertEqual(om.when_full, SMFull.EVICT_WHEN_FULL)
+            for i in range(2000):
+                om['k%d' % i] = 'x' * 100
+            self.assertLess(len(om), 2000)
+            om.destroy()
+        with ObjectMap(64 * 1024, when_full=SMFull.FAIL_WHEN_FULL) as om:
+            self.assertEqual(om.when_full, SMFull.FAIL_WHEN_FULL)
+            accepted, refused = set(), []
+            for i in range(2000):
+                try:
+                    om['k%d' % i] = 'x' * 100
+                    accepted.add('k%d' % i)
+                except ShareException:
+                    refused.append('k%d' % i)
+                    with self.assertRaises(ShareException):
+                        om.setdefault('k%d' % i, 'x' * 100)
+            self.assertTrue(refused)
+            self.assertEqual(set(om), accepted)
+            again = pickle.loads(pickle.dumps(om))
+            self.assertEqual(again.when_full, SMFull.FAIL_WHEN_FULL)
+            again.close()
+            om.destroy()
+        name = 'pyshr_test_objmap_%s' % uuid.uuid4().hex
+        with ObjectMap(4096, name=name, when_full=SMFull.FAIL_WHEN_FULL) as om:
+            self.assertEqual(om.when_full, SMFull.FAIL_WHEN_FULL)
+            with ObjectMap(name=name, read_only=True) as ro:
+                self.assertEqual(ro.when_full, SMFull.FAIL_WHEN_FULL)
+            om.destroy()
+        self.assertFalse(shm_exists(name))
+        with self.assertRaises(ShareException):
+            ObjectMap(4096, when_full=5)
 
     def test_watch(self):
         with ObjectMap() as om:

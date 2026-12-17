@@ -1382,21 +1382,24 @@ class ObjectMap:
         come back as str if they are valid UTF-8, otherwise as bytes.
     '''
 
-    def __init__(self, max_size=0, *, name=None, read_only=False):
-        ''' max_size - memory limit in bytes (a multiple of 4096) at which
-                       least recently written values are evicted, 0 for none
+    def __init__(self, max_size=0, *, name=None, read_only=False,
+                 when_full=SMFull.EVICT_WHEN_FULL):
+        ''' max_size - memory limit in bytes (a multiple of 4096), 0 for none
             name - open or create this named map instead of a private one
             read_only - open the existing named map name read-only
+            when_full - SMFull: at the limit, evict least recently written
+                        values, or raise ShareException; set when the map is
+                        created, as for SharedMap
         '''
         if name is None:
             if read_only:
                 raise ShareException('ObjectMap', 'read_only needs a name')
             name = 'pyshr_map_%d_%s' % (os.getpid(), uuid.uuid4().hex)
-            sm = SharedMap(name, max_size)
+            sm = SharedMap(name, max_size, when_full)
             resource_tracker.register('/' + name, 'shared_memory')
             owner = True
         else:
-            sm = SharedMap(name, max_size, read_only=read_only)
+            sm = SharedMap(name, max_size, when_full, read_only=read_only)
             owner = False
         self._setup(sm, name, max_size, owner, read_only)
 
@@ -1446,6 +1449,11 @@ class ObjectMap:
     def read_only(self):
         ''' True if this map was opened with read_only=True '''
         return self._read_only
+
+    @property
+    def when_full(self):
+        ''' SMFull value: what an add or put does at the size limit '''
+        return self._map().when_full
 
     def _map(self):
         if self._closed:
