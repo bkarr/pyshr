@@ -19,7 +19,7 @@ ffi.set_source("_pyshr",
         #include <time.h>
         #include <stdlib.h>
     """,
-    libraries=["shr", "rt", "atomic"],
+    libraries=["shr", "rt"],
     include_dirs=[_include] if _include else [],
     library_dirs=[_libdir] if _libdir else [],
     runtime_library_dirs=[_libdir] if _libdir else [],

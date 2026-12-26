@@ -8,15 +8,14 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 ## Branches
 
-- **master**: targets libshr 0.20.0 (released v0.6.0), which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **master**: targets libshr 0.21.3 (since v0.7.0), whose headers are the same as in 0.20.0. v0.6.0 is the last release for libshr 0.20.0, which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
 - **future**: merged into master for v0.6.0; new work for libshr's `future` branch goes here
 
 ## Dependencies
 
-- **libshr**: Version 0.20.0 or later (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.21.3 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
-- **libatomic**: Required for 128-bit atomic operations on x86_64
 
 ## Building and Installation
 
@@ -36,9 +35,8 @@ The build process:
 2. Uses `pyshr_build.py:ffi` via the `cffi_modules` parameter
 3. `pyshr_build.py` compiles the CFFI bindings by:
    - Defining C function signatures and types via `ffi.cdef()`
-   - Setting source to include `<shared.h>`, `<shared_q.h>`, `<shared_map.h>` and `<shared_skiplist.h>` and link against `libshr`, `rt`, and `atomic` libraries
+   - Setting source to include `<shared.h>`, `<shared_q.h>`, `<shared_map.h>` and `<shared_skiplist.h>` and link against the `libshr` and `rt` libraries
    - When run directly, calling `ffi.compile()` generates the `_pyshr` extension module
-   - The `atomic` library is required for 128-bit compare-and-swap operations used by libshr
 
 ## Architecture
 
@@ -46,7 +44,7 @@ The build process:
 
 **pyshr_build.py**: CFFI build script that generates Python bindings
 - Defines all C structs, enums, and function signatures from libshr
-- Links against `libshr`, `rt` (POSIX realtime extensions) and `atomic`
+- Links against `libshr` and `rt` (POSIX realtime extensions)
 - Creates the `_pyshr` compiled extension module
 
 **pyshr.py**: Main Python wrapper module
@@ -140,8 +138,8 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.6.0)
-- `__libshr_version__`: minimum required libshr version (current: 0.20.0)
+- `__version__`: pyshr package version (current: 0.7.0)
+- `__libshr_version__`: minimum required libshr version (current: 0.21.3)
 
 ## Platform Compatibility
 
@@ -164,6 +162,13 @@ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.7.0
+
+Requires libshr 0.21.3.
+
+1. **Build** - The extension links only against `libshr` and `rt`
+2. **Queue layout** - libshr 0.21.0 changed the memory layout of queues, so queues made with an earlier libshr are refused and must be created again; maps and skiplists are not affected
 
 ## Changes in v0.6.0
 

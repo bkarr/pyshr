@@ -29,13 +29,11 @@ pyshr provides five parts:
 
 - Linux (libshr uses POSIX shared memory and semaphores)
 - Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
-- [libshr](https://github.com/bkarr/libshr) 0.20.0 or later, installed with
+- [libshr](https://github.com/bkarr/libshr) 0.21.3 or later, installed with
   `shared.h`, `shared_q.h`, `shared_map.h` and `shared_skiplist.h` on the
-  include path and `libshr` on the library path. For libshr 0.19.0, use pyshr
-  0.5.0
+  include path and `libshr` on the library path. For libshr 0.20.0, use pyshr
+  0.6.0; for libshr 0.19.0, use pyshr 0.5.0
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
-- libatomic (part of GCC's runtime). libshr uses 128-bit compare-and-swap, which
-  is provided by libatomic, so the extension module links against it.
 
 ## Installation
 
@@ -44,7 +42,7 @@ pyshr provides five parts:
     ~/pyshr $ python setup.py install
 
 The build compiles a CFFI extension module, `_pyshr`, that links against
-`libshr`, `rt` and `atomic`. The C struct layouts are selected automatically for
+`libshr` and `rt`. The C struct layouts are selected automatically for
 the platform (x86_64 or other).
 
 To build against a libshr that is not installed system-wide, point the build at

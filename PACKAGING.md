@@ -5,7 +5,7 @@ works with no compiler and no separate libshr install.
 
 **Status:** the analysis and decision are done. The wheel build is a plan and has not been built yet.
 The code and config in this document are a starting point that still needs testing. The static link in Step 2
-has been tried locally against libshr v0.20.0 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
+has been tried locally against libshr v0.21.3 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
 
 ---
 
@@ -24,7 +24,6 @@ ctypes **can** do everything pyshr needs. This was checked with a prototype agai
 |---|---|
 | Struct layout | Compiled against `shared_q.h`: `sq_vec_s` is 24 bytes (`len` at offset 8), `sq_item_s` is 64 bytes (`vector` at offset 56), `time_t` is 8 bytes. ctypes `Structure` definitions, including the x86_64 `_zeroes_` pad, gave the same numbers. |
 | Struct returned by value | `shr_q_remove*` returns the 64-byte `sq_item_s` by value. ctypes handles this through libffi: an add followed by a remove returned the data, and removing from an empty queue returned `SH_ERR_EMPTY`. |
-| libatomic | The installed `libshr.so` has an unresolved `__atomic_compare_exchange_16` and no `NEEDED` entry for libatomic. ctypes would have to load `libatomic.so.1` with `RTLD_GLOBAL` before loading libshr. (The cffi build gets around this because it links `-latomic` itself. Since v0.19.0, libshr's `lib/Makefile` records `-latomic` in `libshr.so`, but older installed builds don't have it.) |
 | GIL | `ctypes.CDLL` releases the GIL during calls, as cffi does, so blocking `*_wait` calls and the 0.1 s polling loop in `Queue` would behave the same. |
 | Size of the rewrite | About 120 `ffi`/`lib` uses in `pyshr.py`, all mechanical (`ffi.new` → ctypes instances and `byref`, `ffi.cast`/`ffi.buffer` → `cast`/`string_at`, enum values → Python constants). Roughly 1–2 days including tests. |
 
@@ -60,7 +59,7 @@ People often expect the opposite, so here is the reason:
 |---|---|
 | ctypes | About 2× slower per call. Struct and signature mismatches cause silent memory corruption instead of build errors. |
 | cffi ABI mode (`ffi.dlopen`) | Same libffi overhead and the same loss of layout checking, and it still needs cffi. Worst of both. |
-| cffi API mode, distributed only as source (today) | Fast, but every user needs a C compiler, libshr headers and libraries, and libatomic. |
+| cffi API mode, distributed only as source (today) | Fast, but every user needs a C compiler and the libshr headers and libraries. |
 | **cffi API mode + prebuilt binary wheels** | **Chosen.** Keeps the speed, and installing from PyPI needs no compiler. |
 
 ---
@@ -73,7 +72,7 @@ People often expect the opposite, so here is the reason:
  │ cibuildwheel, inside a manylinux container, per arch       │
  │   1. before-all: clone libshr @ pinned commit, build .a    │
  │   2. build pyshr: cffi compiles _pyshr, links libshr.a     │
- │   3. auditwheel repair → manylinux tag (vendor libatomic)  │
+ │   3. auditwheel repair → manylinux tag                     │
  │   4. test-command: run tests/ against installed wheel      │
  ├────────────────────────────────────────────────────────────┤
  │ build sdist (fallback for unsupported platforms)           │
@@ -85,21 +84,19 @@ People often expect the opposite, so here is the reason:
 
 What the user ends up with:
 
-- A wheel that contains `_pyshr.*.so` with libshr built into it. libatomic is linked statically or copied into the wheel by auditwheel.
+- A wheel that contains `_pyshr.*.so` with libshr built into it.
 - A runtime dependency on `cffi`, needed only for its `_cffi_backend` module. PyPI has prebuilt wheels for it, so users don't notice.
 - On platforms with no wheel, pip falls back to the sdist, which needs libshr and a compiler as it does today.
 
 ### 2.1 Prerequisites checked
 
-Checked on x86_64 against libshr v0.20.0, built with `make` from the tag:
+Checked on x86_64 against libshr v0.21.3, built with `make` from the tagged commit:
 
 - `lib/libshr.a` contains `shared_q.o`, `shared_map.o`, `shared_skiplist.o`, `shared.o` and `shared_int.o`. Outside the debug sections
   they have no absolute 32-bit relocations: they're **built with `-fPIC`**, so they can be linked into a Python
   extension. `src/Makefile` uses `-fPIC` in `CFLAGS`, so libshr built from source in CI will be too.
-- A static `libatomic.a` exists in the local GCC (`/usr/lib/gcc/x86_64-linux-gnu/13/libatomic.a`). Whether the
-  manylinux image's GCC toolset has one is **not yet checked** (see section 5).
 - The static link in Step 2 works: `_pyshr.so` built that way has `libc.so.6` as its only `NEEDED` entry (no
-  libshr, no libatomic), exports no `shr_*` symbols, and passes the full test suite, queue, map and skiplist, with no
+  libshr), exports no `shr_*` symbols, and passes the full test suite, queue, map and skiplist, with no
   libshr on the library path.
 
 ---
@@ -162,14 +159,11 @@ if static_lib:
         include_dirs=include_dirs,
         extra_objects=[static_lib],
         libraries=["rt", "pthread"],     # manylinux_2_28 has glibc 2.28: pthread is still a separate library
-        extra_link_args=[
-            "-Wl,--exclude-libs,ALL",    # do not export libshr symbols from _pyshr.so
-            "-l:libatomic.a",            # static libatomic; drop this and use "-latomic" if the toolset lacks it
-        ],
+        extra_link_args=["-Wl,--exclude-libs,ALL"],   # do not export libshr symbols from _pyshr.so
     )
 else:
     ffi.set_source("_pyshr", SOURCE,
-        libraries=["shr", "rt", "atomic"],
+        libraries=["shr", "rt"],
         include_dirs=include_dirs,
         library_dirs=[lib_dir] if lib_dir else [],
         runtime_library_dirs=[lib_dir] if lib_dir else [],
@@ -179,8 +173,6 @@ else:
 Notes:
 
 - `extra_objects` passes the `.a` path directly, so the linker can't pick up a `libshr.so` installed on the build machine by mistake.
-- setuptools puts `extra_link_args` at the end of the link command, after `libshr.a`, which is the order static
-  libraries need.
 - `--exclude-libs,ALL` hides the bundled libshr symbols. Python loads extensions with `RTLD_LOCAL` anyway, but this
   also stops them from interposing on a system `libshr.so` that the same process might load.
 - The `sh_vec_s` platform detection (`platform.machine()`) stays as it is. In API mode, cffi compares the cdef
@@ -195,8 +187,8 @@ change the bundled library:
 ```bash
 #!/bin/bash
 set -euo pipefail
-LIBSHR_TAG="v0.20.0"
-LIBSHR_COMMIT="5ff49318c10a0f7fe7bd83a996811a7cf3b47ccb"   # commit that v0.20.0 points to
+LIBSHR_TAG="v0.21.3"
+LIBSHR_COMMIT="cb4bfe7df6e156ed78174ef5c0400fa84bdde6cf"   # commit that v0.21.3 points to
 git clone --branch "$LIBSHR_TAG" --depth 1 https://github.com/bkarr/libshr.git /tmp/libshr
 cd /tmp/libshr
 test "$(git rev-parse HEAD)" = "$LIBSHR_COMMIT"
@@ -233,7 +225,7 @@ manylinux-aarch64-image = "manylinux_2_28"
   that the wheel works without a system libshr. The tests use `/dev/shm` and fork/spawn/forkserver. The default
   Docker `/dev/shm` (64 MB) should be enough, but if tests fail with `SH_ERR_NOMEM` or `SH_ERR_SYS`, check this first.
 - After building, cibuildwheel runs `auditwheel repair`. That adds the `manylinux_2_28` tag and copies in any shared
-  libraries left over, such as `libatomic.so.1` if the static link was dropped.
+  libraries left over (none are expected).
 
 #### 4.1 Optional: one wheel per architecture (abi3)
 
@@ -325,7 +317,7 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
 
 ### Step 7: Update the docs
 
-- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.20.0 is bundled, and keep the
+- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.21.3 is bundled, and keep the
   build-from-source instructions for other platforms.
 - CLAUDE.md "Building and Installation": add the static-link environment variables and the cibuildwheel command.
 - Mark `IMPROVEMENT_PLAN.md` §4.2 "Add automatic PyPI publishing on tag" done once Step 5 works.
@@ -351,21 +343,18 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
   `libshr.so` and Python uses the bundled copy, their versions must be compatible. libshr stamps each object with
   a layout version and refuses to open one with a different version (`is_valid` is false and open fails), so a
   mismatch fails cleanly rather than corrupting data. The queue layout version is 3 in every release from
-  v0.17.4 to v0.20.0. Maps first appear in v0.19.0, at layout version 4, unchanged in v0.20.0, so maps made with
-  either release open with the other; maps created by earlier builds of libshr's `future` branch have older
-  versions and won't open. Skiplists first appear in v0.20.0, at layout version 1. **Still open:** whether queues are interchangeable
-  in practice between 0.18.x and 0.20.0 programs, which the matching version number suggests but which hasn't
-  been tested. Document the answer in the README next to the bundled version.
-- **Bundled libshr version: v0.20.0 (decided).** pyshr 0.6.0 needs it: `SharedSkiplist` uses
-  `shared_skiplist.h`, and read-only maps use `shr_map_open_mode`, so pyshr no longer builds against 0.19.0.
-  `__libshr_version__ = 0.20.0` is the minimum for source builds. Wheels bundle v0.20.0 (tag commit
-  `5ff49318c10a0f7fe7bd83a996811a7cf3b47ccb`). This follows the earlier decisions to bundle v0.18.3 (pyshr
-  queue only) and v0.19.0 (pyshr 0.5.0, which added maps).
-- **x86_64 CPU baseline.** libshr builds with `-mcx16`. GCC still sends 16-byte CAS through libatomic, which picks
-  `cmpxchg16b` at runtime. Practically every x86_64 CPU since about 2006 has it, but very early x86_64 CPUs don't.
+  v0.17.4 to v0.20.1, and 4 since v0.21.0, so queues can't be shared between a wheel and a program that uses libshr
+  v0.20.1 or earlier. Maps first appear in v0.19.0, at layout version 4, unchanged in v0.21.3, so maps made with
+  one of these releases open with the others; maps created by earlier builds of libshr's `future` branch have older
+  versions and won't open. Skiplists first appear in v0.20.0, at layout version 1, also
+  unchanged in v0.21.3. Document this in the README next to the bundled version.
+- **Bundled libshr version: v0.21.3.** `__libshr_version__ = 0.21.3` is also the minimum for source builds: it is
+  the first release that needs no other library than libc. Wheels bundle v0.21.3 (tag commit
+  `cb4bfe7df6e156ed78174ef5c0400fa84bdde6cf`). This follows the earlier decisions to bundle v0.18.3 (pyshr
+  queue only), v0.19.0 (pyshr 0.5.0, which added maps) and v0.20.0 (pyshr 0.6.0, which added skiplists).
+- **x86_64 CPU baseline.** libshr builds with `-mcx16`, and its 16-byte CAS is an inline `cmpxchg16b`. Practically
+  every x86_64 CPU since about 2006 has it, but very early x86_64 CPUs don't.
   This is acceptable; note it in the README.
-- **Static libatomic in manylinux_2_28.** Not yet checked whether the image's GCC toolset has `libatomic.a`. If it
-  doesn't, link `-latomic` and let auditwheel copy `libatomic.so.1` into the wheel. Both give a working wheel.
 - **Linux only.** libshr depends on POSIX shared memory and Linux behavior. No macOS or Windows wheels.
 - **musllinux (Alpine):** skipped at first. Add it if anyone asks. libshr would need to build against musl.
 - **sdist users** still need libshr installed system-wide plus a compiler, exactly as today.
