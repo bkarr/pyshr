@@ -8,12 +8,12 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 ## Branches
 
-- **master**: targets libshr 0.21.3 (since v0.7.0), whose headers are the same as in 0.20.0. v0.6.0 is the last release for libshr 0.20.0, which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **master**: targets libshr 0.21.10 (since v0.7.1), whose headers declare the same as in 0.20.0. v0.7.0 is the last release for libshr 0.21.3 to 0.21.9. v0.6.0 is the last release for libshr 0.20.0, which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
 - **future**: merged into master for v0.6.0; new work for libshr's `future` branch goes here
 
 ## Dependencies
 
-- **libshr**: Version 0.21.3 or later (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.21.10 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 
@@ -138,8 +138,8 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.7.0)
-- `__libshr_version__`: minimum required libshr version (current: 0.21.3)
+- `__version__`: pyshr package version (current: 0.7.1)
+- `__libshr_version__`: minimum required libshr version (current: 0.21.10)
 
 ## Platform Compatibility
 
@@ -162,6 +162,13 @@ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.7.1
+
+Requires libshr 0.21.10. The memory layouts are those of 0.21.3, so existing queues, maps and skiplists still open, but every program that shares one should be rebuilt: one that is not can still damage a map or skiplist for the others. libshr's `CHANGELOG.md` also says which objects to create again.
+
+1. **libshr fixes** - Among others: lost or damaged entries in maps and skiplists (0.21.7, 0.21.9, 0.21.10); waits that returned at once after one `SharedQueue.prod()` (0.21.5); `exceeds_idle_time()` returning `True` up to a second early (0.21.6)
+2. **Error text** - An empty part in a multi-part map value is now refused with "invalid argument", as for queues, not "not enough memory"; it is still a `ShareException`
 
 ## Changes in v0.7.0
 

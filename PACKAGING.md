@@ -5,7 +5,7 @@ works with no compiler and no separate libshr install.
 
 **Status:** the analysis and decision are done. The wheel build is a plan and has not been built yet.
 The code and config in this document are a starting point that still needs testing. The static link in Step 2
-has been tried locally against libshr v0.21.3 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
+has been tried locally against libshr v0.21.10 (see 2.1); cibuildwheel, auditwheel and the workflow have not.
 
 ---
 
@@ -90,7 +90,7 @@ What the user ends up with:
 
 ### 2.1 Prerequisites checked
 
-Checked on x86_64 against libshr v0.21.3, built with `make` from the tagged commit:
+Checked on x86_64 against libshr v0.21.10, built with `make` from the tagged commit:
 
 - `lib/libshr.a` contains `shared_q.o`, `shared_map.o`, `shared_skiplist.o`, `shared.o` and `shared_int.o`. Outside the debug sections
   they have no absolute 32-bit relocations: they're **built with `-fPIC`**, so they can be linked into a Python
@@ -187,8 +187,8 @@ change the bundled library:
 ```bash
 #!/bin/bash
 set -euo pipefail
-LIBSHR_TAG="v0.21.3"
-LIBSHR_COMMIT="cb4bfe7df6e156ed78174ef5c0400fa84bdde6cf"   # commit that v0.21.3 points to
+LIBSHR_TAG="v0.21.10"
+LIBSHR_COMMIT="d57fcb4ce132ee51742686c558227ff8e2f1e657"   # commit that v0.21.10 points to
 git clone --branch "$LIBSHR_TAG" --depth 1 https://github.com/bkarr/libshr.git /tmp/libshr
 cd /tmp/libshr
 test "$(git rev-parse HEAD)" = "$LIBSHR_COMMIT"
@@ -317,7 +317,7 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
 
 ### Step 7: Update the docs
 
-- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.21.3 is bundled, and keep the
+- README "Installation": `pip install pyshr` (Linux x86_64/aarch64), state that libshr v0.21.10 is bundled, and keep the
   build-from-source instructions for other platforms.
 - CLAUDE.md "Building and Installation": add the static-link environment variables and the cibuildwheel command.
 - Mark `IMPROVEMENT_PLAN.md` §4.2 "Add automatic PyPI publishing on tag" done once Step 5 works.
@@ -344,14 +344,15 @@ unzip -o wheelhouse/<wheel>.whl -d /tmp/w && readelf -d /tmp/w/_pyshr*.so | grep
   a layout version and refuses to open one with a different version (`is_valid` is false and open fails), so a
   mismatch fails cleanly rather than corrupting data. The queue layout version is 3 in every release from
   v0.17.4 to v0.20.1, and 4 since v0.21.0, so queues can't be shared between a wheel and a program that uses libshr
-  v0.20.1 or earlier. Maps first appear in v0.19.0, at layout version 4, unchanged in v0.21.3, so maps made with
+  v0.20.1 or earlier. Maps first appear in v0.19.0, at layout version 4, unchanged in v0.21.10, so maps made with
   one of these releases open with the others; maps created by earlier builds of libshr's `future` branch have older
   versions and won't open. Skiplists first appear in v0.20.0, at layout version 1, also
-  unchanged in v0.21.3. Document this in the README next to the bundled version.
-- **Bundled libshr version: v0.21.3.** `__libshr_version__ = 0.21.3` is also the minimum for source builds: it is
-  the first release that needs no other library than libc. Wheels bundle v0.21.3 (tag commit
-  `cb4bfe7df6e156ed78174ef5c0400fa84bdde6cf`). This follows the earlier decisions to bundle v0.18.3 (pyshr
-  queue only), v0.19.0 (pyshr 0.5.0, which added maps) and v0.20.0 (pyshr 0.6.0, which added skiplists).
+  unchanged in v0.21.10. Document this in the README next to the bundled version.
+- **Bundled libshr version: v0.21.10.** `__libshr_version__ = 0.21.10` is also the minimum for source builds, for
+  its fixes to queues, maps and skiplists. Wheels bundle v0.21.10 (tag commit
+  `d57fcb4ce132ee51742686c558227ff8e2f1e657`). This follows the earlier decisions to bundle v0.18.3 (pyshr
+  queue only), v0.19.0 (pyshr 0.5.0, which added maps), v0.20.0 (pyshr 0.6.0, which added skiplists) and v0.21.3
+  (pyshr 0.7.0, the first that needs no other library than libc).
 - **x86_64 CPU baseline.** libshr builds with `-mcx16`, and its 16-byte CAS is an inline `cmpxchg16b`. Practically
   every x86_64 CPU since about 2006 has it, but very early x86_64 CPUs don't.
   This is acceptable; note it in the README.
