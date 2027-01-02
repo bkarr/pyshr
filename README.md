@@ -29,11 +29,11 @@ pyshr provides five parts:
 
 - Linux (libshr uses POSIX shared memory and semaphores)
 - Python 3.8 or later (`Queue` relies on `multiprocessing.resource_tracker`)
-- [libshr](https://github.com/bkarr/libshr) 0.21.10 or later, installed with
+- [libshr](https://github.com/bkarr/libshr) 0.21.12 or later, installed with
   `shared.h`, `shared_q.h`, `shared_map.h` and `shared_skiplist.h` on the
-  include path and `libshr` on the library path. For libshr 0.21.3 to
-  0.21.9, use pyshr 0.7.0; for libshr 0.20.0, use pyshr 0.6.0; for libshr
-  0.19.0, use pyshr 0.5.0
+  include path and `libshr` on the library path. For libshr 0.21.10
+  or 0.21.11, use pyshr 0.7.1; for libshr 0.21.3 to 0.21.9, use pyshr 0.7.0;
+  for libshr 0.20.0, use pyshr 0.6.0; for libshr 0.19.0, use pyshr 0.5.0
 - [cffi](https://pypi.org/project/cffi/) 1.3.1 or later
 
 ## Installation
