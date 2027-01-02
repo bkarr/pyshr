@@ -8,12 +8,12 @@ pyshr is a Python package that provides bindings to the libshr C library using C
 
 ## Branches
 
-- **master**: targets libshr 0.21.10 (since v0.7.1), whose headers declare the same as in 0.20.0. v0.7.0 is the last release for libshr 0.21.3 to 0.21.9. v0.6.0 is the last release for libshr 0.20.0, which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
+- **master**: targets libshr 0.21.12 (since v0.7.2), whose headers declare the same as in 0.20.0. v0.7.1 is the last release for libshr 0.21.10 and 0.21.11. v0.7.0 is the last release for libshr 0.21.3 to 0.21.9. v0.6.0 is the last release for libshr 0.20.0, which added `shared_skiplist` and read-only opens for maps and skiplists (`shr_map_open_mode`, `shr_sl_open_mode`); pyshr 0.6.0 does not build against libshr 0.19.0, and v0.5.0 is the last release for it. Earlier, libshr 0.19.0 added `shared_map` and changed shared types: `sq_vec_s` became `sh_vec_s` (in the new `shared.h`), `shr_q_addv*` take a `repr` argument, `sh_type_e` renamed `SH_VECTOR_T`/`SH_STRM_T` to `SH_TUPLE_T`/`SH_OBJ_T`, replaced `SH_UTF16_T` with `SH_DICT_T` and dropped `SH_STRUCT_T`, and `sh_status_e` gained `SH_ERR_BOUNDS`. pyshr 0.5.0 and later do not build against libshr 0.18.x or earlier; v0.4.0 is the last release for libshr 0.17.3 / 0.18.x (queue only)
 - **future**: merged into master for v0.6.0; new work for libshr's `future` branch goes here
 
 ## Dependencies
 
-- **libshr**: Version 0.21.10 or later (https://github.com/bkarr/libshr)
+- **libshr**: Version 0.21.12 or later (https://github.com/bkarr/libshr)
 - **cffi**: Version 1.3.1 or later
 - **Python**: 3.8 or later, enforced by `python_requires` in `setup.py` (`Queue` relies on `multiprocessing.resource_tracker`, added in 3.8). Python 2 is not supported; the codebase was converted from Python 2
 
@@ -138,8 +138,8 @@ SharedQueue supports two paradigms:
 ## Version Information
 
 When updating versions, modify `__about__.py`:
-- `__version__`: pyshr package version (current: 0.7.1)
-- `__libshr_version__`: minimum required libshr version (current: 0.21.10)
+- `__version__`: pyshr package version (current: 0.7.2)
+- `__libshr_version__`: minimum required libshr version (current: 0.21.12)
 
 ## Platform Compatibility
 
@@ -162,6 +162,14 @@ PYTHONPATH=.:build/lib.linux-x86_64-cpython-312 python3 -m unittest discover -s 
 ## Line Endings
 
 All files in this repository use LF line endings. Keep it that way: do not introduce CRLF.
+
+## Changes in v0.7.2
+
+Requires libshr 0.21.12. The memory layouts have not changed, so existing queues, maps and skiplists still open, but every program that shares one should be rebuilt: a C program that is not can still damage a map or skiplist for the others. The wrapper needed no change: it copies keys to `bytes` before each call, so libshr's faults with a key in the receive buffer (0.21.11) could not start from Python.
+
+1. **Remove without memory** - A remove that has no memory for the item now raises `ShareException` and leaves the item on the queue. Before 0.21.11 `SharedQueue.remove()` returned `[]`, as for an empty queue, `Queue.get()` raised "item was not added by pyshr.Queue", and the item was lost
+2. **Full `/dev/shm`** - Creating a queue, map or skiplist there now raises `ShareException`; before 0.21.11 it ended the program with SIGBUS
+3. **Other libshr fixes** - Two calls of `SharedQueue.event()` at once could end the program (0.21.11); a `SharedSkiplist` with `SLFull.EVICT_LOW` or `EVICT_HIGH` could refuse a key that it should have taken (0.21.12)
 
 ## Changes in v0.7.1
 
